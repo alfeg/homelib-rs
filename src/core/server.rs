@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    net::TcpListener,
+    net::{TcpListener, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::Mutex,
@@ -230,6 +230,23 @@ fn free_port() -> Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
+/// A port for other peers, free for both TCP and UDP. Left alone, TorrServe takes any free TCP port and
+/// exits if UDP cannot have the same one. Windows reserves whole blocks of UDP ports, for Hyper-V for
+/// example, and hands out TCP ports in order, so a few attempts in a row can all fail.
+fn peer_port() -> Result<u16> {
+    // Rejected ports stay taken until the end, so that the system offers new ones.
+    let mut rejected = Vec::new();
+    for _ in 0..100 {
+        let udp = UdpSocket::bind("0.0.0.0:0")?;
+        let port = udp.local_addr()?.port();
+        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
+            return Ok(port);
+        }
+        rejected.push(udp);
+    }
+    bail!("Не удалось найти свободный порт для TorrServe")
+}
+
 fn start(binary: &Path, dir: &Path, mut port: impl FnMut() -> Result<u16>, job: &Job) -> Result<Server> {
     fs::create_dir_all(dir)?;
     // Two servers cannot share one database, so a second copy of the application is refused.
@@ -267,7 +284,9 @@ enum Launch {
 fn launch(binary: &Path, dir: &Path, port: u16, lock: File, job: &Job) -> Result<Launch> {
     let mut command = Command::new(binary);
     command
-        .args(["-i", "127.0.0.1", "-p", &port.to_string(), "-d"])
+        .args(["-i", "127.0.0.1", "-p", &port.to_string()])
+        .args(["--torrentaddr", &format!(":{}", peer_port()?)])
+        .arg("-d")
         .arg(dir)
         .arg("-l")
         .arg(dir.join("torrserve.log"))
