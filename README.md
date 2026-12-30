@@ -34,12 +34,16 @@ cargo run --release
 
 Поднимите `version` в `Cargo.toml`, соберите проект, чтобы обновился `Cargo.lock`, опишите версию в
 `CHANGELOG.md` и отправьте тег с тем же номером. GitHub Actions проверит код тестами и опубликует релиз с exe
-для Windows и этим описанием:
+для Windows, установщиком и этим описанием. Тот же процесс можно запустить вручную в разделе Actions: он
+только соберёт файлы, без релиза.
 
 ```sh
 git tag v0.1.1
 git push origin main v0.1.1
 ```
+
+После изменения зависимостей обновите список лицензий: `python tools/licenses.py`. Установщик описан в
+`installer/homelib.iss` и собирается с помощью [Inno Setup](https://jrsoftware.org/isinfo.php).
 
 ## Где лежат файлы
 

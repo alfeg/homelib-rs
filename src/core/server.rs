@@ -20,6 +20,7 @@ use super::{
 };
 
 pub const VERSION: &str = "MatriX.153";
+pub const HOMEPAGE: &str = "https://github.com/YouROK/TorrServer";
 const START_ATTEMPTS: u32 = 3;
 
 struct Release {

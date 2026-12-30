@@ -1,9 +1,11 @@
 # Pushing a tag such as v0.1.0 builds the app and publishes a GitHub release.
+# Started by hand, it only builds: the files are attached to the run.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -32,16 +34,32 @@ jobs:
       - name: The version is the same in the tag, Cargo.toml and CHANGELOG.md
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          [ "$GITHUB_REF_TYPE" = tag ] || exit 0
           [ "$TAG" = "v$version" ] || { echo "::error::Tag $TAG, but Cargo.toml has $version"; exit 1; }
           grep -qxF "## $version" CHANGELOG.md || { echo "::error::No $version in CHANGELOG.md"; exit 1; }
+
+      - name: The list of licenses is up to date
+        run: python tools/licenses.py --check
 
       - run: cargo build --release --locked
 
       - name: Package
         run: |
           mkdir dist
-          cp target/release/homelib.exe "dist/homelib-$TAG-windows-x64.exe"
+          cp target/release/homelib.exe "dist/HomeLib-$VERSION-windows-x64-Portable.exe"
+          MSYS_NO_PATHCONV=1 "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" /Q "/DVersion=$VERSION" installer/homelib.iss
           cd dist && sha256sum *.exe | tee SHA256SUMS.txt
+
+      - name: The installer installs and uninstalls
+        shell: pwsh
+        run: |
+          $app = "$env:LOCALAPPDATA\Programs\HomeLib"
+          $setup = Get-Item dist/*-Setup.exe
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER' -Wait -PassThru
+          if ($p.ExitCode -or -not (Test-Path "$app\homelib.exe")) { throw "install: $($p.ExitCode)" }
+          $p = Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES' -Wait -PassThru
+          if ($p.ExitCode -or (Test-Path "$app\homelib.exe")) { throw "uninstall: $($p.ExitCode)" }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -51,6 +69,7 @@ jobs:
 
   publish:
     needs: [test, build]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write

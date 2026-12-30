@@ -1,5 +1,6 @@
 //! The window. Views own their state here and hand blocking work to [`crate::core`].
 
+mod about;
 mod app;
 mod browser;
 mod setup;

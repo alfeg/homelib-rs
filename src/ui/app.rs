@@ -17,6 +17,7 @@ use gpui_kit::{
 };
 
 use super::{
+    about::{self, About},
     browser::{Browser, BrowserEvent},
     progress_text,
     setup::{self, Setup, SetupEvent},
@@ -34,6 +35,7 @@ enum Screen {
     Setup(Entity<Setup>, #[allow(dead_code)] Subscription),
     Loading,
     Library,
+    About(Entity<About>, #[allow(dead_code)] Subscription),
 }
 
 enum Connection {
@@ -150,6 +152,16 @@ impl App {
             SetupEvent::Submit(config) => this.reconfigure(config.clone(), window, cx),
         });
         self.screen = Screen::Setup(setup, events);
+        cx.notify();
+    }
+
+    fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let about = cx.new(|_| About::new());
+        let events = cx.subscribe_in(&about, window, |this, _, _: &about::Close, _, cx| {
+            this.screen = Screen::Library;
+            cx.notify();
+        });
+        self.screen = Screen::About(about, events);
         cx.notify();
     }
 
@@ -529,6 +541,14 @@ impl App {
                     .icon(IconName::Settings)
                     .tooltip("Настройки")
                     .on_click(cx.listener(|this, _, window, cx| this.show_setup(None, window, cx))),
+            )
+            .right(
+                Button::new("about")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Info)
+                    .tooltip("О программе")
+                    .on_click(cx.listener(|this, _, window, cx| this.show_about(window, cx))),
             );
         v_flex().size_full().child(div().flex_1().min_h_0().child(browser.clone())).child(status)
     }
@@ -544,6 +564,7 @@ impl Render for App {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match (&self.screen, &self.browser) {
             (Screen::Setup(setup, _), _) => setup.clone().into_any_element(),
+            (Screen::About(about, _), _) => about.clone().into_any_element(),
             (Screen::Library, Some((browser, _))) => {
                 let browser = browser.clone();
                 self.render_library(&browser, cx).into_any_element()
