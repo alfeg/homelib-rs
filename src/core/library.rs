@@ -17,6 +17,11 @@ use super::{
     torrserve::reread_damaged,
 };
 
+/// Whether the list of books of this library is already on disk.
+pub fn is_cached(config: &Config) -> bool {
+    config.info_hash().is_ok_and(|hash| cache_path(&hash).exists())
+}
+
 fn cache_path(hash: &str) -> PathBuf {
     data_dir().join("inpx").join(format!("{hash}.inpx"))
 }

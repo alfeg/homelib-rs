@@ -19,9 +19,16 @@ use gpui_kit::{
 use super::{
     browser::{Browser, BrowserEvent},
     progress_text,
-    setup::{Setup, SetupEvent},
+    setup::{self, Setup, SetupEvent},
 };
-use crate::core::{books, catalog::Catalog, config::Config, library, progress::Job, server::Server};
+use crate::core::{
+    books,
+    catalog::Catalog,
+    config::{Config, ServerMode},
+    library,
+    progress::Job,
+    server::{self, Server},
+};
 
 enum Screen {
     Setup(Entity<Setup>, #[allow(dead_code)] Subscription),
@@ -33,6 +40,8 @@ enum Connection {
     /// Nothing to connect for: the library has no magnet.
     Off,
     Connecting(Job),
+    /// TorrServe has to be downloaded, which the user has not agreed to.
+    NeedsDownload(u64),
     Ready(Arc<Server>),
     Failed(SharedString),
 }
@@ -41,6 +50,8 @@ pub struct App {
     config: Config,
     screen: Screen,
     connection: Connection,
+    /// Whether the user agreed to download TorrServe.
+    may_download: bool,
     browser: Option<(Entity<Browser>, Subscription)>,
     /// Opening the library, or refreshing its catalogue.
     job: Job,
@@ -82,6 +93,7 @@ impl App {
             config: config.unwrap_or_default(),
             screen: Screen::Loading,
             connection: Connection::Off,
+            may_download: false,
             browser: None,
             job: Job::default(),
             refreshing: false,
@@ -92,7 +104,7 @@ impl App {
         };
         this.apply_theme(window, cx);
         if first_run {
-            this.show_setup(error, window, cx);
+            this.show_setup_as(setup::Mode::FirstRun, error, window, cx);
         } else {
             this.open(window, cx);
         }
@@ -117,9 +129,19 @@ impl App {
     }
 
     fn show_setup(&mut self, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let can_cancel = self.browser.is_some();
+        let mode = if self.browser.is_some() { setup::Mode::Settings } else { setup::Mode::Resume };
+        self.show_setup_as(mode, error, window, cx);
+    }
+
+    fn show_setup_as(
+        &mut self,
+        mode: setup::Mode,
+        error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let config = self.config.clone();
-        let setup = cx.new(|cx| Setup::new(config, can_cancel, error, window, cx));
+        let setup = cx.new(|cx| Setup::new(config, mode, error, window, cx));
         let events = cx.subscribe_in(&setup, window, |this, _, event, window, cx| match event {
             SetupEvent::Cancel => {
                 this.screen = Screen::Library;
@@ -134,6 +156,8 @@ impl App {
     fn reconfigure(&mut self, config: Config, window: &mut Window, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.config, config);
         self.save_config(window, cx);
+        // The form names the download on the button that leads here.
+        self.may_download = true;
         let same_server =
             (old.server_mode, &old.server_url) == (self.config.server_mode, &self.config.server_url);
         if !same_server || self.config.magnet.is_empty() {
@@ -203,6 +227,18 @@ impl App {
         if let Connection::Connecting(job) = &self.connection {
             job.cancel();
         }
+        // Also reached when a new version of HomeLib comes with a newer TorrServe.
+        if self.config.server_mode == ServerMode::Managed
+            && !self.may_download
+            && let Some(size) = server::download_size_mb()
+        {
+            self.connection = Connection::NeedsDownload(size);
+            if self.browser.is_none() {
+                self.show_setup(None, window, cx);
+            }
+            cx.notify();
+            return;
+        }
         // While there is nothing else to show, connecting is the job on the loading screen.
         let job = if self.browser.is_some() { Job::default() } else { self.job.clone() };
         self.connection = Connection::Connecting(job.clone());
@@ -260,6 +296,7 @@ impl App {
 
     fn cancel_loading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.job.cancel();
+        self.may_download = false;
         self.open_task = None;
         self.connect_task = None;
         if matches!(self.connection, Connection::Connecting(_)) {
@@ -308,6 +345,13 @@ impl App {
             }
             Connection::Off => {
                 window.push_notification("Чтобы скачивать книги, укажите magnet-ссылку в настройках", cx);
+                return;
+            }
+            Connection::NeedsDownload(_) => {
+                window.push_notification(
+                    "Чтобы скачивать книги, нужен TorrServe. Скачать его можно внизу окна",
+                    cx,
+                );
                 return;
             }
             Connection::Failed(error) => {
@@ -403,6 +447,9 @@ impl App {
             Connection::Connecting(job) => {
                 (progress_text(&job.snapshot()), cx.theme().muted_foreground, false)
             }
+            Connection::NeedsDownload(_) => {
+                ("Для скачивания книг нужен TorrServe".into(), cx.theme().muted_foreground, false)
+            }
             Connection::Ready(server) => {
                 let kind =
                     if server.is_managed() { "работает в фоне" } else { "внешний" };
@@ -434,6 +481,24 @@ impl App {
                         .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
                 )
             })
+            .when_some(
+                match self.connection {
+                    Connection::NeedsDownload(size) => Some(size),
+                    _ => None,
+                },
+                |bar, size| {
+                    bar.right(
+                        Button::new("install")
+                            .outline()
+                            .xsmall()
+                            .label(format!("Скачать TorrServe ({size} МБ)"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.may_download = true;
+                                this.connect(window, cx);
+                            })),
+                    )
+                },
+            )
             .right(
                 Button::new("refresh")
                     .ghost()

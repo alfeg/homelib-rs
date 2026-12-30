@@ -5,7 +5,7 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -20,6 +20,7 @@ use super::{
 };
 
 pub const VERSION: &str = "MatriX.153";
+const START_ATTEMPTS: u32 = 3;
 
 struct Release {
     asset: &'static str,
@@ -68,6 +69,11 @@ pub fn download_size_mb() -> Option<u64> {
     (!is_installed(&binary_path(), &release)).then_some(release.size / 1_000_000)
 }
 
+/// Where the managed server and its files are kept.
+pub fn folder() -> PathBuf {
+    data_dir().join("torrserve")
+}
+
 /// A TorrServe already running on this computer, as `(url, version)`.
 pub fn discover() -> Option<(String, String)> {
     let version = Client::new(DEFAULT_SERVER_URL).ok()?.echo().ok()?;
@@ -93,7 +99,7 @@ impl Server {
             ServerMode::Managed => {
                 let binary = install(job)?;
                 job.stage("Запуск TorrServe");
-                start(&binary, &data_dir().join("torrserve"), job)
+                start(&binary, &folder(), free_port, job)
             }
         }
     }
@@ -128,7 +134,7 @@ impl Drop for Server {
 
 fn binary_path() -> PathBuf {
     let name = format!("TorrServer-{VERSION}{}", std::env::consts::EXE_SUFFIX);
-    data_dir().join("torrserve").join(name)
+    folder().join(name)
 }
 
 fn is_installed(path: &Path, release: &Release) -> bool {
@@ -218,7 +224,12 @@ impl Drop for Partial {
     }
 }
 
-fn start(binary: &Path, dir: &Path, job: &Job) -> Result<Server> {
+/// A free port, so that a TorrServe the user runs on 8090 is never disturbed.
+fn free_port() -> Result<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+fn start(binary: &Path, dir: &Path, mut port: impl FnMut() -> Result<u16>, job: &Job) -> Result<Server> {
     fs::create_dir_all(dir)?;
     // Two servers cannot share one database, so a second copy of the application is refused.
     let lock = File::create(dir.join("homelib.lock"))?;
@@ -230,9 +241,29 @@ fn start(binary: &Path, dir: &Path, job: &Job) -> Result<Server> {
         }
         job.sleep(Duration::from_millis(200))?;
     }
-    // A free port, so that a TorrServe the user runs on 8090 is never disturbed.
-    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let mut attempt = 1;
+    loop {
+        // Another program can take the port before the server does; the server then exits.
+        match launch(binary, dir, port()?, lock.try_clone()?, job)? {
+            Launch::Ready(server) => return Ok(server),
+            Launch::Exited(status) if attempt < START_ATTEMPTS => {
+                log::warn!("TorrServe exited on start, attempt {attempt}: {status}");
+                attempt += 1;
+            }
+            Launch::Exited(status) => bail!(
+                "TorrServe завершился при запуске ({status}). Журнал: {}",
+                dir.join("torrserve.log").display()
+            ),
+        }
+    }
+}
 
+enum Launch {
+    Ready(Server),
+    Exited(ExitStatus),
+}
+
+fn launch(binary: &Path, dir: &Path, port: u16, lock: File, job: &Job) -> Result<Launch> {
     let mut command = Command::new(binary);
     command
         .args(["-i", "127.0.0.1", "-p", &port.to_string(), "-d"])
@@ -260,17 +291,14 @@ fn start(binary: &Path, dir: &Path, job: &Job) -> Result<Server> {
     loop {
         if let Ok(version) = server.client.echo() {
             server.version = version;
-            return Ok(server);
+            return Ok(Launch::Ready(server));
         }
         let exited = match server.managed.as_mut().and_then(|m| m.get_mut().unwrap().as_mut()) {
             Some(process) => process.child.try_wait()?,
             None => None,
         };
         if let Some(status) = exited {
-            bail!(
-                "TorrServe завершился при запуске ({status}). Журнал: {}",
-                dir.join("torrserve.log").display()
-            );
+            return Ok(Launch::Exited(status));
         }
         if Instant::now() > deadline {
             bail!("TorrServe не ответил за 30 секунд. Журнал: {}", dir.join("torrserve.log").display());
@@ -368,5 +396,23 @@ mod tests {
         save_verified(&b"abc"[..], &path, &release, &Job::default()).unwrap();
         assert!(is_installed(&path, &release));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[ignore = "needs HOMELIB_HOME with TorrServe already downloaded"]
+    fn a_busy_port_is_replaced() {
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = taken.local_addr().unwrap().port();
+        let mut ports = vec![free_port().unwrap(), busy];
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(&binary_path(), dir.path(), || Ok(ports.pop().unwrap()), &Job::default()).unwrap();
+        assert!(ports.is_empty(), "the busy port was tried first");
+        assert!(server.is_alive() && !server.client.url().ends_with(&format!(":{busy}")));
+        let client = server.client.clone();
+        drop(server);
+        assert!(client.echo().is_err());
+
+        let error = start(&binary_path(), dir.path(), || Ok(busy), &Job::default()).err().unwrap();
+        assert!(error.to_string().contains("завершился при запуске"), "{error}");
     }
 }
