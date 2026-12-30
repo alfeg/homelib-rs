@@ -56,8 +56,10 @@ git push origin v0.1.0
 ## Проверка
 
 ```sh
-cargo test
+cargo test --no-default-features
 ```
+
+Без окна (`--no-default-features`) тесты собираются намного быстрее.
 
 Проверки на настоящих данных запускаются отдельно, см. `tests/real.rs`. Окном можно управлять из скрипта:
 

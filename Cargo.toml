@@ -13,13 +13,17 @@ path = "src/lib.rs"
 [[bin]]
 name = "homelib"
 path = "src/main.rs"
+required-features = ["ui"]
 
 [features]
+default = ["ui"]
+# The window. Tests do not need it, and without it they build many times faster.
+ui = ["dep:gpui-kit"]
 # In-process UI driver (scripted input, screenshots). Debug builds only.
-driver = ["gpui-kit/driver"]
+driver = ["ui", "gpui-kit/driver"]
 
 [dependencies]
-gpui-kit = "=1.2.0"
+gpui-kit = { version = "=1.2.0", optional = true }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
