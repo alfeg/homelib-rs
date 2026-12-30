@@ -32,7 +32,7 @@ impl Default for Config {
         Self {
             server_mode: ServerMode::Managed,
             server_url: DEFAULT_SERVER_URL.into(),
-            magnet: String::new(),
+            magnet: DEFAULT_MAGNET.into(),
             inpx_path: String::new(),
             download_dir: dirs::download_dir().unwrap_or_else(|| PathBuf::from(".")).join("HomeLib"),
             dark: true,
@@ -43,6 +43,13 @@ impl Default for Config {
 /// `127.0.0.1` rather than `localhost`: with VPN adapters the latter can lose ~200 ms per
 /// request to a failed IPv6 attempt.
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8090";
+
+/// The library offered on first run.
+pub const DEFAULT_MAGNET: &str = concat!(
+    "magnet:?xt=urn:btih:3e97813a45bf53c8dbd174e51937de5a62569797",
+    "&dn=fb2.Flibusta.Net&xl=588754368304",
+    "&tr=http%3A%2F%2Fbt.booktracker.work%2Fann%3Fmagnet",
+);
 
 impl Config {
     /// `None` on first run. A damaged file is an error, so that it is not silently replaced.
@@ -115,6 +122,7 @@ mod tests {
         ] {
             assert_eq!(parse_info_hash(&magnet).unwrap(), hash);
         }
+        assert_eq!(Config::default().info_hash().unwrap(), "3e97813a45bf53c8dbd174e51937de5a62569797");
         assert!(parse_info_hash("").is_err());
         assert!(parse_info_hash("magnet:?xt=urn:btih:1234").is_err());
         assert!(parse_info_hash(&format!("http://x/?xt=urn:btih:{hash}")).is_err());
