@@ -32,12 +32,13 @@ cargo run --release
 
 ## Выпуск версии
 
-Поднимите `version` в `Cargo.toml`, соберите проект, чтобы обновился `Cargo.lock`, и отправьте тег с тем же номером.
-GitHub Actions проверит код тестами и опубликует релиз с exe для Windows:
+Поднимите `version` в `Cargo.toml`, соберите проект, чтобы обновился `Cargo.lock`, опишите версию в
+`CHANGELOG.md` и отправьте тег с тем же номером. GitHub Actions проверит код тестами и опубликует релиз с exe
+для Windows и этим описанием:
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.1
+git push origin main v0.1.1
 ```
 
 ## Где лежат файлы
