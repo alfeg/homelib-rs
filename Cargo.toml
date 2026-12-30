@@ -1,0 +1,55 @@
+[package]
+name = "homelib"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+description = "Standalone desktop client for INPX book libraries distributed over BitTorrent"
+default-run = "homelib"
+
+[lib]
+name = "homelib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "homelib"
+path = "src/main.rs"
+
+[features]
+# In-process UI driver (scripted input, screenshots). Debug builds only.
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+gpui-kit = "=1.2.0"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The TLS of the operating system: a bundled one adds megabytes.
+ureq = { version = "3", default-features = false, features = ["json", "native-tls-no-default"] }
+zip = { version = "8", default-features = false, features = ["deflate"] }
+encoding_rs = "0.8"
+sha2 = "0.10"
+dirs = "6"
+log = "0.4"
+env_logger = "0.11"
+rayon = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

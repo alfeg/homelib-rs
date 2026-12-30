@@ -1,0 +1,59 @@
+//! The window. Views own their state here and hand blocking work to [`crate::core`].
+
+mod app;
+mod browser;
+mod setup;
+mod table;
+
+use gpui_kit::*;
+
+pub fn run() {
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::component::set_locale("ru");
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let options = WindowOptions {
+            titlebar: Some(TitlebarOptions { title: Some("HomeLib".into()), ..Default::default() }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1280.), px(820.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(860.), px(520.))),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| app::App::new(window, cx)))
+            .detach_and_log_err(cx);
+    });
+}
+
+/// `684652` to `684 652`.
+fn grouped(number: usize) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('\u{a0}');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+fn progress_text(progress: &crate::core::progress::Progress) -> String {
+    let megabytes = |bytes: u64| format!("{:.1}", bytes as f64 / 1e6);
+    match (progress.bytes, progress.total) {
+        (_, 0) => format!("{}…", progress.stage),
+        (true, total) => {
+            format!("{}: {} из {} МБ", progress.stage, megabytes(progress.done), megabytes(total))
+        }
+        (false, total) => {
+            format!("{}: {} из {}", progress.stage, grouped(progress.done as usize), grouped(total as usize))
+        }
+    }
+}

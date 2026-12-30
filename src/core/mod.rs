@@ -1,0 +1,13 @@
+//! Everything the application does, with no dependency on the UI. All calls here block; the UI
+//! runs them on background threads.
+
+pub mod books;
+pub mod catalog;
+pub mod config;
+pub mod genres;
+pub mod inpx;
+pub mod library;
+pub mod progress;
+pub mod search;
+pub mod server;
+pub mod torrserve;
