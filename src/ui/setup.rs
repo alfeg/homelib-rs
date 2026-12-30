@@ -319,26 +319,26 @@ impl Setup {
         let mut plan = Vec::new();
         if !config.magnet.is_empty() {
             plan.push(match (config.server_mode, self.download_mb) {
-                (ServerMode::Existing, _) => format!("Подключиться к TorrServe {}", config.server_url),
+                (ServerMode::Existing, _) => format!("Подключится к TorrServe {}", config.server_url),
                 (ServerMode::Managed, None) => {
-                    format!("Запускать TorrServe {}, пока открыт HomeLib", server::VERSION)
+                    format!("Будет запускать TorrServe {}, пока открыт HomeLib", server::VERSION)
                 }
                 (ServerMode::Managed, Some(size)) => format!(
-                    "Скачать TorrServe {} с GitHub ({size} МБ) в {} и запускать его, пока открыт HomeLib",
+                    "Скачает TorrServe {} с GitHub ({size} МБ) в {} и будет запускать его, пока открыт HomeLib",
                     server::VERSION,
                     server::folder().display(),
                 ),
             });
         }
         plan.push(if !config.inpx_path.is_empty() {
-            format!("Открыть список книг {}", config.inpx_path)
+            format!("Откроет список книг {}", config.inpx_path)
         } else if library::is_cached(config) {
-            "Открыть уже скачанный список книг".to_owned()
+            "Откроет уже скачанный список книг".to_owned()
         } else {
-            "Скачать из раздачи список книг, около 40 МБ".to_owned()
+            "Скачает из раздачи список книг, около 40 МБ".to_owned()
         });
         if !config.magnet.is_empty() {
-            plan.push("Книги скачивать только по вашей команде, по одной".to_owned());
+            plan.push("Будет скачивать книги только по вашей команде, по одной".to_owned());
         }
         plan
     }
