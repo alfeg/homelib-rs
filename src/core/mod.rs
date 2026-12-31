@@ -4,6 +4,8 @@
 pub mod books;
 pub mod catalog;
 pub mod config;
+pub mod filter;
+mod fuzzy;
 pub mod genres;
 pub mod inpx;
 pub mod library;

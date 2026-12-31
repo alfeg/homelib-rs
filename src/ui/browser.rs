@@ -19,9 +19,13 @@ use gpui_kit::{
     *,
 };
 
-use super::{grouped, table::Books};
+use super::{
+    grouped,
+    table::{self, Books},
+};
 use crate::core::{
     catalog::Catalog,
+    filter::Columns,
     genres,
     search::{Query, Results, SortKey, search},
 };
@@ -62,6 +66,8 @@ pub struct Browser {
     year_from: Entity<InputState>,
     year_to: Entity<InputState>,
     lang: Entity<SelectState<Vec<Lang>>>,
+    /// Inputs in the table header, one per column.
+    filters: Vec<Entity<InputState>>,
     pub table: Entity<TableState<Books>>,
     genre_scroll: UniformListScrollHandle,
     search_task: Option<Task<()>>,
@@ -85,11 +91,13 @@ impl Browser {
         let year_to = input("по");
         let any = Lang { code: None, title: "Все языки".into() };
         let lang = cx.new(|cx| SelectState::new(vec![any], Some(IndexPath::default()), window, cx));
-        let books = Books::new(catalog.clone(), saved, cx.weak_entity());
+        let filters = table::filter_inputs(window, cx);
+        let books = Books::new(catalog.clone(), filters.clone(), saved, cx.weak_entity());
         let table = cx.new(|cx| TableState::new(books, window, cx).col_selectable(false).col_movable(false));
 
         let mut subscriptions: Vec<_> = [&text, &year_from, &year_to]
             .into_iter()
+            .chain(&filters)
             .map(|input| {
                 cx.subscribe(input, |this, _, event, cx| {
                     if matches!(event, InputEvent::Change) {
@@ -122,6 +130,7 @@ impl Browser {
             year_from,
             year_to,
             lang,
+            filters,
             table,
             genre_scroll: UniformListScrollHandle::new(),
             search_task: None,
@@ -140,7 +149,14 @@ impl Browser {
         let total = grouped(self.catalog.len());
         match self.results.books.len() {
             found if found == self.catalog.len() => format!("Книг: {total}"),
-            found => format!("Найдено {} из {total}", grouped(found)),
+            found => {
+                let text = format!("Найдено {} из {total}", grouped(found));
+                match self.results.similar {
+                    0 => text,
+                    similar if similar == found => format!("{text}, все по похожим словам"),
+                    similar => format!("{text}, по похожим словам {}", grouped(similar)),
+                }
+            }
         }
     }
 
@@ -155,6 +171,7 @@ impl Browser {
         self.query.genres.clear();
         self.reset_years(window, cx);
         self.reset_lang(window, cx);
+        self.reset_columns(window, cx);
         self.text.update(cx, |input, cx| input.set_value(text, window, cx));
         self.read_inputs(cx);
         self.search(Duration::ZERO, None, cx);
@@ -168,6 +185,27 @@ impl Browser {
         self.query.text = self.text.read(cx).value().to_string();
         self.query.year_from = year(&self.year_from);
         self.query.year_to = year(&self.year_to);
+        let column = |index: usize| self.filters[index].read(cx).value().to_string();
+        self.query.columns = Columns {
+            title: column(table::TITLE),
+            authors: column(table::AUTHORS),
+            series: column(table::SERIES),
+            genres: column(table::GENRES),
+            lang: column(table::LANG),
+            date: column(table::DATE),
+        };
+    }
+
+    pub fn clear_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_columns(window, cx);
+        self.read_inputs(cx);
+        self.search(Duration::ZERO, None, cx);
+    }
+
+    fn reset_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in &self.filters {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
     }
 
     fn reset_years(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -378,9 +416,15 @@ impl Render for Browser {
                         .p_3()
                         .child(Input::new(&self.text).cleanable(true).aria_label("Поиск по библиотеке")),
                 )
-                .child(div().flex_1().min_h_0().child(
-                    DataTable::new(&self.table).bordered(false).stripe(true).accessibility_label("Книги"),
-                )),
+                .child(
+                    div().flex_1().min_h_0().child(
+                        DataTable::new(&self.table)
+                            .bordered(false)
+                            .stripe(true)
+                            .header_row_height(px(table::HEADER_HEIGHT))
+                            .accessibility_label("Книги"),
+                    ),
+                ),
         )
     }
 }

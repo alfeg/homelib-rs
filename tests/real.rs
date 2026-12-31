@@ -12,6 +12,7 @@ use std::time::Instant;
 use homelib::core::{
     books,
     config::{Config, ServerMode},
+    filter::Columns,
     library,
     progress::Job,
     search::{Query, SortKey, search},
@@ -34,19 +35,42 @@ fn catalog() {
     println!("{} books, version {:?}", catalog.len(), catalog.version);
     assert!(catalog.len() > 1000);
 
-    for text in ["", "а", "чук и гек", "стругацкие", "мед", "толстой война"]
-    {
+    for text in [
+        "",
+        "а",
+        "чук и гек",
+        "стругацкие",
+        "мед",
+        "толстой война",
+        "булгоков мастер",
+        "дастоевский",
+        "гари потер",
+    ] {
         let query = Query { text: text.into(), ..Default::default() };
         let found = timed(&format!("search {text:?}"), || search(&catalog, &query));
         println!(
-            "  {} books, years {:?}, top genre {:?}",
+            "  {} books, {} similar, years {:?}, top genre {:?}",
             found.books.len(),
+            found.similar,
             found.years,
             found.genres.first()
         );
         for id in found.books.iter().take(3) {
             let book = catalog.book(*id);
             println!("    {} | {} | {}", book.title(), book.authors(), book.series_label());
+        }
+    }
+    for (name, columns) in [
+        ("authors", Columns { authors: "стругацкие".into(), ..Default::default() }),
+        ("genres", Columns { genres: "фант".into(), ..Default::default() }),
+        ("date", Columns { date: "2020-2022".into(), ..Default::default() }),
+    ] {
+        let query = Query { columns, ..Default::default() };
+        let found = timed(&format!("column {name}"), || search(&catalog, &query));
+        println!("  {} books, {} similar", found.books.len(), found.similar);
+        for id in found.books.iter().take(3) {
+            let book = catalog.book(*id);
+            println!("    {} | {}", book.title(), book.authors());
         }
     }
     for sort in [SortKey::Title, SortKey::Series, SortKey::Date] {

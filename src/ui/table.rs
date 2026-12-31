@@ -7,10 +7,13 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
+        input::{Input, InputState},
         menu::{PopupMenu, PopupMenuItem},
         table::{Column, ColumnSort, TableDelegate, TableState},
+        tooltip::Tooltip,
         v_flex,
     },
+    prelude::FluentBuilder as _,
     *,
 };
 
@@ -26,30 +29,43 @@ struct ColumnSpec {
     name: &'static str,
     width: f32,
     sort: Option<SortKey>,
+    /// Shown in the empty filter.
+    hint: &'static str,
 }
 
-const TITLE: usize = 0;
-const AUTHORS: usize = 1;
-const SERIES: usize = 2;
-const GENRES: usize = 3;
-const LANG: usize = 4;
-const DATE: usize = 5;
-const SIZE: usize = 6;
+pub const TITLE: usize = 0;
+pub const AUTHORS: usize = 1;
+pub const SERIES: usize = 2;
+pub const GENRES: usize = 3;
+pub const LANG: usize = 4;
+pub const DATE: usize = 5;
+pub const SIZE: usize = 6;
 const ACTION: usize = 7;
 
 const COLUMNS: [ColumnSpec; 8] = [
-    ColumnSpec { name: "Название", width: 224.0, sort: Some(SortKey::Title) },
-    ColumnSpec { name: "Авторы", width: 170.0, sort: Some(SortKey::Authors) },
-    ColumnSpec { name: "Серия", width: 130.0, sort: Some(SortKey::Series) },
-    ColumnSpec { name: "Жанры", width: 145.0, sort: None },
-    ColumnSpec { name: "Язык", width: 64.0, sort: Some(SortKey::Lang) },
-    ColumnSpec { name: "Добавлена", width: 102.0, sort: Some(SortKey::Date) },
-    ColumnSpec { name: "Размер", width: 80.0, sort: Some(SortKey::Size) },
-    ColumnSpec { name: "", width: 96.0, sort: None },
+    ColumnSpec { name: "Название", width: 224.0, sort: Some(SortKey::Title), hint: "Фильтр" },
+    ColumnSpec { name: "Авторы", width: 170.0, sort: Some(SortKey::Authors), hint: "Фильтр" },
+    ColumnSpec { name: "Серия", width: 125.0, sort: Some(SortKey::Series), hint: "Фильтр" },
+    ColumnSpec { name: "Жанры", width: 125.0, sort: None, hint: "Фильтр" },
+    ColumnSpec { name: "Язык", width: 74.0, sort: Some(SortKey::Lang), hint: "Код" },
+    ColumnSpec { name: "Добавлена", width: 122.0, sort: Some(SortKey::Date), hint: "Годы" },
+    ColumnSpec { name: "Размер", width: 88.0, sort: Some(SortKey::Size), hint: "" },
+    ColumnSpec { name: "", width: 96.0, sort: None, hint: "" },
 ];
+
+pub const HEADER_HEIGHT: f32 = 62.0;
+
+/// One input per column up to the size, in the order of the columns.
+pub fn filter_inputs(window: &mut Window, cx: &mut App) -> Vec<Entity<InputState>> {
+    COLUMNS[..SIZE]
+        .iter()
+        .map(|spec| cx.new(|cx| InputState::new(window, cx).placeholder(spec.hint)))
+        .collect()
+}
 
 pub struct Books {
     catalog: Arc<Catalog>,
+    filters: Vec<Entity<InputState>>,
     pub rows: Vec<u32>,
     browser: WeakEntity<Browser>,
     /// Books being fetched.
@@ -59,8 +75,13 @@ pub struct Books {
 }
 
 impl Books {
-    pub fn new(catalog: Arc<Catalog>, saved: HashSet<String>, browser: WeakEntity<Browser>) -> Self {
-        Self { catalog, rows: Vec::new(), browser, fetching: HashSet::new(), saved }
+    pub fn new(
+        catalog: Arc<Catalog>,
+        filters: Vec<Entity<InputState>>,
+        saved: HashSet<String>,
+        browser: WeakEntity<Browser>,
+    ) -> Self {
+        Self { catalog, filters, rows: Vec::new(), browser, fetching: HashSet::new(), saved }
     }
 
     fn is_saved(&self, book: &Book) -> bool {
@@ -129,6 +150,66 @@ impl TableDelegate for Books {
         self.browser.update(cx, |browser, cx| browser.sort_by(key, descending, cx)).ok();
     }
 
+    fn render_th(
+        &mut self,
+        index: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let spec = &COLUMNS[index];
+        if index == SIZE {
+            // At the height of the names above the filters.
+            return div().flex_1().h(px(HEADER_HEIGHT)).pt_2().child(spec.name).into_any_element();
+        }
+        let Some(filter) = self.filters.get(index) else {
+            let used = self.filters.iter().any(|filter| !filter.read(cx).value().is_empty());
+            let browser = self.browser.clone();
+            let reset = Button::new("reset-columns").ghost().xsmall().label("Сбросить").on_click(
+                move |_, window, cx| {
+                    cx.stop_propagation();
+                    browser.update(cx, |browser, cx| browser.clear_columns(window, cx)).ok();
+                },
+            );
+            // In line with the filters.
+            return v_flex()
+                .h(px(HEADER_HEIGHT))
+                .pb_2()
+                .justify_end()
+                .when(used, |el| el.child(reset))
+                .into_any_element();
+        };
+        let active = !filter.read(cx).value().trim().is_empty();
+        let tooltip = match index {
+            LANG => "Код языка или несколько: ru, uk",
+            DATE => "Год, месяц или период: 2020, 2020-05, 2015-2020, >2015",
+            GENRES => "Начало слов из названия жанра",
+            _ => "Начало слов",
+        };
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(div().truncate().when(active, |el| el.text_color(cx.theme().foreground)).child(spec.name))
+            .child(
+                // A click into the input is not a click on the header.
+                div()
+                    .id(("filter", index))
+                    .w_full()
+                    .text_left()
+                    .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        Input::new(filter)
+                            .xsmall()
+                            // The narrow ones need the room for the text.
+                            .cleanable(index < LANG)
+                            .aria_label(format!("Фильтр: {}", spec.name)),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_td(
         &mut self,
         row: usize,
@@ -155,6 +236,20 @@ impl TableDelegate for Books {
                     browser.update(cx, |_, cx| cx.emit(event)).ok();
                 });
             return h_flex().size_full().items_center().child(button).into_any_element();
+        }
+        if column == SERIES
+            && !book.series().is_empty()
+            && let Some(number) = book.series_number()
+        {
+            // The number stays in view when the name does not fit.
+            return h_flex()
+                .w_full()
+                .gap_1()
+                .child(div().min_w_0().truncate().child(book.series().to_owned()))
+                .child(
+                    div().flex_shrink_0().text_color(cx.theme().muted_foreground).child(format!("#{number}")),
+                )
+                .into_any_element();
         }
         let text = Self::cell(&book, column);
         let cell = div().w_full().truncate();

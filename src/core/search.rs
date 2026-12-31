@@ -1,18 +1,37 @@
 //! Full-text search and filtering over a [`Catalog`].
 //!
 //! Every query word must match the beginning of a word in the title, authors, series or
-//! language. Case and the е/ё difference are ignored.
+//! language. Case and the е/ё difference are ignored. When that finds little, words that differ
+//! by an ending or a typo match too, below the exact ones.
 
 use std::{cmp::Ordering, collections::HashMap, ops::Range};
 
 use rayon::prelude::*;
 
-use super::catalog::{Book, Catalog};
+use super::{
+    catalog::{Book, Catalog},
+    filter::{self, Columns},
+    fuzzy::Pattern,
+    genres,
+};
 
 const TITLE: u8 = 1;
 const AUTHORS: u8 = 2;
 const SERIES: u8 = 4;
 const LANG: u8 = 8;
+const ANYWHERE: u8 = TITLE | AUTHORS | SERIES | LANG;
+
+/// With at least this many books found there is no need for similar words.
+const ENOUGH: usize = 100;
+/// More than any sum of word scores.
+const EXACT_BONUS: f32 = 1e4;
+
+/// A word to find in some of the fields.
+#[derive(PartialEq)]
+struct Wanted {
+    word: String,
+    fields: u8,
+}
 
 #[derive(Clone, Copy)]
 struct Posting {
@@ -35,15 +54,36 @@ impl Index {
         start..start + len
     }
 
-    /// Adds each book's best score for `word` into `scores` and returns the books that matched.
-    fn score(&self, word: &str, scores: &mut [f32]) -> Vec<u32> {
+    /// Terms to look up for `word` and how close each is to it.
+    fn terms_for(&self, word: &str, similar: bool) -> Vec<(usize, f32)> {
+        let prefix = self.prefix(word);
+        // A whole-word match outranks a longer word that merely starts the same.
+        let mut terms: Vec<_> = prefix
+            .clone()
+            .map(|term| (term, if self.terms[term].len() == word.len() { 2.0 } else { 1.0 }))
+            .collect();
+        if similar && let Some(pattern) = Pattern::new(word) {
+            terms.par_extend(
+                (0..self.terms.len())
+                    .into_par_iter()
+                    .filter(|term| !prefix.contains(term))
+                    .filter_map(|term| Some((term, pattern.closeness(&self.terms[term])?))),
+            );
+        }
+        terms
+    }
+
+    /// Adds each book's best score for the word into `scores` and returns the books that matched.
+    fn score(&self, wanted: &Wanted, similar: bool, scores: &mut [f32]) -> Vec<u32> {
         let mut matched = Vec::new();
-        for term in self.prefix(word) {
-            // A whole-word match outranks a longer word that merely starts the same.
-            let closeness = if self.terms[term].len() == word.len() { 2.0 } else { 1.0 };
+        for (term, closeness) in self.terms_for(&wanted.word, similar) {
             let range = self.offsets[term] as usize..self.offsets[term + 1] as usize;
             for posting in &self.postings[range] {
-                let score = closeness * field_weight(posting.fields);
+                let fields = posting.fields & wanted.fields;
+                if fields == 0 {
+                    continue;
+                }
+                let score = closeness * field_weight(fields);
                 let slot = &mut scores[posting.book as usize];
                 if *slot == 0.0 {
                     matched.push(posting.book);
@@ -187,6 +227,7 @@ pub enum SortKey {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Query {
     pub text: String,
+    pub columns: Columns,
     /// Any of these genre codes. Empty means no filter.
     pub genres: Vec<String>,
     pub lang: Option<String>,
@@ -199,6 +240,8 @@ pub struct Query {
 #[derive(Clone, Debug, Default)]
 pub struct Results {
     pub books: Vec<u32>,
+    /// How many of the books match only by similar words.
+    pub similar: usize,
     /// Codes and counts, most frequent first. The genre filter itself is not applied, so the
     /// list stays stable while genres are being picked.
     pub genres: Vec<(String, usize)>,
@@ -210,7 +253,8 @@ pub struct Results {
 
 pub fn search(catalog: &Catalog, query: &Query) -> Results {
     let mut scores = Vec::new();
-    let text_matches = match_text(catalog, &query.text, &mut scores);
+    let mut text_matches = match_text(catalog, query, &mut scores);
+    filter_columns(catalog, &query.columns, &mut text_matches);
 
     let years = text_matches
         .par_iter()
@@ -253,8 +297,13 @@ pub fn search(catalog: &Catalog, query: &Query) -> Results {
     }
 
     sort(catalog, query, &scores, &mut books);
+    let similar = match scores.is_empty() {
+        true => 0,
+        false => books.iter().filter(|book| scores[**book as usize] < EXACT_BONUS).count(),
+    };
     Results {
         books,
+        similar,
         genres: ranked(&catalog.genres, &genre_counts),
         langs: ranked(&catalog.langs, &lang_counts),
         years,
@@ -268,24 +317,67 @@ fn merge(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> Option<(u32, u32)> {
     }
 }
 
-/// Books matching every word. `scores` is filled only when there is something to rank.
-fn match_text(catalog: &Catalog, text: &str, scores: &mut Vec<f32>) -> Vec<u32> {
-    let mut words: Vec<String> = Vec::new();
+/// The distinct words of `text`. `None` for punctuation alone, which matches nothing.
+fn words(text: &str, fields: u8) -> Option<Vec<Wanted>> {
+    let mut words = Vec::new();
     for_each_word(text, &mut String::new(), |word| {
-        if !words.iter().any(|w| w == word) {
-            words.push(word.to_owned());
+        let wanted = Wanted { word: word.to_owned(), fields };
+        if !words.contains(&wanted) {
+            words.push(wanted);
         }
     });
-    if words.is_empty() {
-        // Punctuation alone is a query that matches nothing, not an empty query.
-        return if text.trim().is_empty() { (0..catalog.len() as u32).collect() } else { Vec::new() };
+    (!words.is_empty() || text.trim().is_empty()).then_some(words)
+}
+
+/// Books matching the text and the text columns. `scores` is filled only when there is something
+/// to rank.
+fn match_text(catalog: &Catalog, query: &Query, scores: &mut Vec<f32>) -> Vec<u32> {
+    let columns = &query.columns;
+    let mut wanted = Vec::new();
+    for (text, fields) in [
+        (&query.text, ANYWHERE),
+        (&columns.title, TITLE),
+        (&columns.authors, AUTHORS),
+        (&columns.series, SERIES),
+    ] {
+        match words(text, fields) {
+            Some(words) => wanted.extend(words),
+            None => return Vec::new(),
+        }
+    }
+    if wanted.is_empty() {
+        return (0..catalog.len() as u32).collect();
     }
 
+    let exact = match_words(catalog, &wanted, false, scores);
+    let matched = if exact.len() < ENOUGH && wanted.iter().any(|w| Pattern::new(&w.word).is_some()) {
+        match_words(catalog, &wanted, true, scores)
+    } else {
+        exact.clone()
+    };
+    // Prefer titles that are little more than the query: "Чук и Гек" before "Чук и Гек. Рассказы".
+    // Likewise, books by the author before anthologies with dozens of them.
+    let title_words = wanted.iter().filter(|w| w.fields & TITLE != 0).count();
+    let author_words = wanted.iter().filter(|w| w.fields == AUTHORS).count();
+    let share =
+        |words: usize, text: &str| (words as f32 / text.split_whitespace().count().max(1) as f32).min(1.0);
+    for id in &matched {
+        let book = catalog.book(*id);
+        scores[*id as usize] += share(title_words, book.title()) + share(author_words, book.authors());
+    }
+    for book in exact {
+        scores[book as usize] += EXACT_BONUS;
+    }
+    matched
+}
+
+/// Books matching every word, each with the sum of its word scores.
+fn match_words(catalog: &Catalog, wanted: &[Wanted], similar: bool, scores: &mut Vec<f32>) -> Vec<u32> {
     *scores = vec![0.0; catalog.len()];
     let mut word_scores = vec![0.0; catalog.len()];
     let mut matched: Option<Vec<u32>> = None;
-    for word in &words {
-        let hits = catalog.index.score(word, &mut word_scores);
+    for wanted in wanted {
+        let hits = catalog.index.score(wanted, similar, &mut word_scores);
         let kept = match matched.take() {
             None => hits.clone(),
             Some(previous) => previous.into_iter().filter(|b| word_scores[*b as usize] > 0.0).collect(),
@@ -298,14 +390,37 @@ fn match_text(catalog: &Catalog, text: &str, scores: &mut Vec<f32>) -> Vec<u32> 
         }
         matched = Some(kept);
     }
+    matched.unwrap_or_default()
+}
 
-    let matched = matched.unwrap_or_default();
-    // Prefer titles that are little more than the query: "Чук и Гек" before "Чук и Гек. Рассказы".
-    for book in &matched {
-        let title_words = catalog.book(*book).title().split_whitespace().count().max(1);
-        scores[*book as usize] += (words.len() as f32 / title_words as f32).min(1.0);
+/// Applies the columns that are not searched as text.
+fn filter_columns(catalog: &Catalog, columns: &Columns, books: &mut Vec<u32>) {
+    if let Some(range) = filter::dates(&columns.date) {
+        books.retain(|id| range.contains(&catalog.book(*id).date()));
     }
-    matched
+    let codes = folded_words(&columns.lang);
+    if !codes.is_empty() {
+        let fits = flags(&catalog.langs, |code| codes.iter().any(|c| code.starts_with(c.as_str())));
+        books.retain(|id| fits[catalog.book(*id).lang_id() as usize]);
+    }
+    let wanted = folded_words(&columns.genres);
+    if !wanted.is_empty() {
+        let fits = flags(&catalog.genres, |code| {
+            let label = folded_words(genres::label(code));
+            wanted.iter().all(|wanted| label.iter().any(|word| word.starts_with(wanted.as_str())))
+        });
+        books.retain(|id| catalog.book(*id).genre_ids().iter().any(|genre| fits[*genre as usize]));
+    }
+}
+
+fn folded_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for_each_word(text, &mut String::new(), |word| words.push(word.to_owned()));
+    words
+}
+
+fn flags(names: &super::catalog::Names, fits: impl Fn(&str) -> bool) -> Vec<bool> {
+    (0..names.len()).map(|id| fits(names.get(id))).collect()
 }
 
 fn ranked(names: &super::catalog::Names, counts: &[usize]) -> Vec<(String, usize)> {
@@ -426,6 +541,72 @@ mod tests {
         assert!(search(&c, &q).books.is_empty());
         let q = Query { genres: vec!["".into()], ..Default::default() };
         assert_eq!(search(&c, &q).books, [3]);
+    }
+
+    #[test]
+    fn similar_words_come_after_exact_ones() {
+        let c = catalog(&[
+            ["Стругацкий,Аркадий,", "sf", "Пикник на обочине", "", "", "2020-01-01", "ru"],
+            ["Иванов,Иван,", "sf", "Стругацкие", "", "", "2010-01-01", "ru"],
+            ["Булгаков,Михаил,", "prose", "Мастер и Маргарита", "", "", "2010-01-01", "ru"],
+        ]);
+        let r = search(&c, &Query { text: "стругацкие".into(), ..Default::default() });
+        assert_eq!((r.books, r.similar), (vec![1, 0], 1));
+        let r = search(&c, &Query { text: "булгоков мастером".into(), ..Default::default() });
+        assert_eq!((r.books, r.similar), (vec![2], 1));
+        assert_eq!(find(&c, "булгоков пикник"), [0u32; 0], "every word is still required");
+    }
+
+    #[test]
+    fn enough_exact_matches_leave_similar_words_out() {
+        let mut rows = vec![["", "", "Войны", "", "", "", "ru"]];
+        rows.resize(1 + ENOUGH, ["", "", "Война", "", "", "", "ru"]);
+        let r = search(&catalog(&rows), &Query { text: "война".into(), ..Default::default() });
+        assert_eq!((r.books.len(), r.similar), (ENOUGH, 0));
+    }
+
+    #[test]
+    fn column_filters_look_only_at_their_column() {
+        let c = sample();
+        let by = |set: fn(&mut Columns)| {
+            let mut query = Query::default();
+            set(&mut query.columns);
+            search(&c, &query).books
+        };
+        assert_eq!(by(|f| f.title = "чук".into()), [1, 0]);
+        assert_eq!(by(|f| f.title = "гайдар".into()), [0u32; 0]);
+        assert_eq!(by(|f| f.authors = "гайдар".into()), [0, 1]);
+        assert_eq!(by(|f| f.series = "школа".into()), [2, 1]);
+        assert_eq!(by(|f| f.lang = "en, r".into()), [0, 2, 1, 3]);
+        assert_eq!(by(|f| f.lang = "e".into()), [3]);
+        assert_eq!(by(|f| f.date = "2008-2010".into()), [2, 1]);
+        assert_eq!(by(|f| f.date = "<2030".into()), [0, 2, 1], "undated books match no date");
+        assert_eq!(by(|f| f.date = "20".into()), [0, 2, 1, 3], "unfinished");
+        assert_eq!(by(|f| f.title = "...".into()), [0u32; 0]);
+        assert_eq!(by(|f| (f.title, f.authors) = ("мед".into(), "иван".into())), [2]);
+    }
+
+    #[test]
+    fn author_column_puts_anthologies_last() {
+        let c = catalog(&[
+            ["Лем,Станислав,", "sf", "Солярис", "", "", "2010-01-01", "ru"],
+            ["Лем,Станислав,:Азимов,Айзек,", "sf", "Сборник", "", "", "2020-01-01", "ru"],
+        ]);
+        let columns = Columns { authors: "лем".into(), ..Default::default() };
+        assert_eq!(search(&c, &Query { columns, ..Default::default() }).books, [0, 1]);
+    }
+
+    #[test]
+    fn genre_column_matches_the_name_shown() {
+        let c = sample();
+        let word = genres::label("child_sf").split_whitespace().next().unwrap().to_uppercase();
+        let c2 = catalog(&[["", "child_sf", "А", "", "", "", "ru"], ["", "", "Б", "", "", "", "ru"]]);
+        let query = |text: &str| Query {
+            columns: Columns { genres: text.into(), ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(search(&c2, &query(&word)).books, [0]);
+        assert!(search(&c, &query("нетжанра")).books.is_empty());
     }
 
     #[test]
