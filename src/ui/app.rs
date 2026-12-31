@@ -20,7 +20,7 @@ use gpui_kit::{
 use super::{
     about::{self, About},
     browser::{Browser, BrowserEvent},
-    progress_text,
+    progress_text, refresh,
     setup::{self, Setup, SetupEvent},
 };
 use crate::core::{
@@ -219,7 +219,7 @@ impl App {
                     this.connect(window, cx);
                 }
                 Ok(None) => match &this.connection {
-                    Connection::Ready(server) => this.fetch(server.clone(), window, cx),
+                    Connection::Ready(server) => this.fetch(this.config.clone(), server.clone(), window, cx),
                     // Connecting continues with the catalogue once the server answers.
                     _ => this.connect(window, cx),
                 },
@@ -287,7 +287,7 @@ impl App {
                     this.connection = Connection::Ready(server.clone());
                     cx.notify();
                     if this.browser.is_none() {
-                        this.fetch(server, window, cx);
+                        this.fetch(this.config.clone(), server, window, cx);
                     }
                 }
                 Err(e) => {
@@ -303,14 +303,22 @@ impl App {
         }));
     }
 
-    fn fetch(&mut self, server: Arc<Server>, window: &mut Window, cx: &mut Context<Self>) {
-        let (config, job) = (self.config.clone(), self.job.clone());
+    /// Fetches the catalogue `config` names. Its link is kept only once that works.
+    fn fetch(&mut self, config: Config, server: Arc<Server>, window: &mut Window, cx: &mut Context<Self>) {
+        let job = self.job.clone();
+        let magnet = config.magnet.clone();
         self.open_task = Some(cx.spawn_in(window, async move |this, cx| {
             let catalog = cx.background_spawn(async move { library::fetch(&config, &server, &job) }).await;
             this.update_in(cx, |this, window, cx| {
                 this.refreshing = false;
                 match catalog {
-                    Ok(catalog) => this.show_library(catalog, window, cx),
+                    Ok(catalog) => {
+                        if this.config.magnet != magnet {
+                            this.config.magnet = magnet;
+                            this.save_config(window, cx);
+                        }
+                        this.show_library(catalog, window, cx)
+                    }
                     Err(e) => this.open_failed(e, window, cx),
                 }
             })
@@ -318,15 +326,31 @@ impl App {
         }));
     }
 
-    /// Fetches the catalogue again while the current one stays usable.
-    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.weak_entity();
+        let accept = move |magnet: String, window: &mut Window, cx: &mut gpui_kit::App| {
+            app.update(cx, |this, cx| this.refresh(magnet, window, cx)).ok();
+        };
+        refresh::ask(self.config.magnet.clone(), accept, window, cx);
+    }
+
+    /// Fetches the catalogue from the torrent while the current one stays usable.
+    fn refresh(&mut self, magnet: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Connection::Ready(server) = &self.connection {
             let server = server.clone();
             self.job = Job::default();
             self.refreshing = true;
-            self.fetch(server, window, cx);
+            self.fetch(Config { magnet, ..self.config.clone() }, server, window, cx);
             cx.notify();
         }
+    }
+
+    /// A torrent nobody shares is searched for without end, so there has to be a way out.
+    fn cancel_refresh(&mut self, cx: &mut Context<Self>) {
+        self.job.cancel();
+        self.open_task = None;
+        self.refreshing = false;
+        cx.notify();
     }
 
     fn cancel_loading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -542,11 +566,20 @@ impl App {
                     .ghost()
                     .xsmall()
                     .label("Обновить каталог")
-                    .tooltip("Скачать каталог из раздачи заново")
+                    .tooltip("Скачать каталог из новой раздачи или заново из этой")
                     .loading(self.refreshing)
                     .disabled(!ready || self.refreshing || !self.config.inpx_path.is_empty())
-                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.ask_refresh(window, cx))),
             )
+            .when(self.refreshing, |bar| {
+                bar.right(
+                    Button::new("cancel-refreshing")
+                        .ghost()
+                        .xsmall()
+                        .label("Отмена")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_refresh(cx))),
+                )
+            })
             .right(
                 Button::new("theme")
                     .ghost()

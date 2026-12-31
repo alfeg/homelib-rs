@@ -285,10 +285,10 @@ impl TableDelegate for Books {
                 browser.update(cx, |_, cx| cx.emit(event(id))).ok();
             }
         };
-        let find = |text: String| {
+        let find = |column: usize, text: String| {
             let browser = self.browser.clone();
             move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                browser.update(cx, |browser, cx| browser.find(text.clone(), window, cx)).ok();
+                browser.update(cx, |browser, cx| browser.find(column, text.clone(), window, cx)).ok();
             }
         };
         let mut menu = menu.item(
@@ -304,11 +304,13 @@ impl TableDelegate for Books {
         }
         // Anthologies can list dozens of authors; the first few are enough for a menu.
         for author in book.authors().split(", ").filter(|author| !author.is_empty()).take(5) {
-            menu =
-                menu.item(PopupMenuItem::new(format!("Найти: {author}")).on_click(find(author.to_owned())));
+            menu = menu.item(
+                PopupMenuItem::new(format!("Найти: {author}")).on_click(find(AUTHORS, author.to_owned())),
+            );
         }
         if !book.series().is_empty() {
-            menu = menu.item(PopupMenuItem::new("Найти всю серию").on_click(find(book.series().to_owned())));
+            menu = menu
+                .item(PopupMenuItem::new("Найти всю серию").on_click(find(SERIES, book.series().to_owned())));
         }
         menu
     }

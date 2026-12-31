@@ -3,6 +3,7 @@
 mod about;
 mod app;
 mod browser;
+mod refresh;
 mod setup;
 mod table;
 

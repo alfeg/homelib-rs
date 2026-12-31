@@ -166,13 +166,15 @@ impl Browser {
         self.search(Duration::ZERO, None, cx);
     }
 
-    /// Replaces the query text and clears the filters, so that nothing hides the matches.
-    pub fn find(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Filters one column of the table and clears everything else, so that nothing hides the
+    /// matches.
+    pub fn find(&mut self, column: usize, text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.query.genres.clear();
         self.reset_years(window, cx);
         self.reset_lang(window, cx);
         self.reset_columns(window, cx);
-        self.text.update(cx, |input, cx| input.set_value(text, window, cx));
+        self.text.update(cx, |input, cx| input.set_value("", window, cx));
+        self.filters[column].update(cx, |input, cx| input.set_value(text, window, cx));
         self.read_inputs(cx);
         self.search(Duration::ZERO, None, cx);
     }
