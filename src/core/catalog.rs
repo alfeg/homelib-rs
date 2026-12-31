@@ -80,6 +80,27 @@ impl Catalog {
         Book { catalog: self, record: &self.records[id as usize] }
     }
 
+    /// The same book in other formats, one of each. Collections list every format as a book of its own.
+    pub fn other_formats(&self, id: u32) -> Vec<u32> {
+        let book = self.book(id);
+        let title = book.title().to_lowercase();
+        let mut formats = vec![book.format()];
+        let mut found = Vec::new();
+        for (other, record) in self.records.iter().enumerate() {
+            if record.authors != book.record.authors || record.ext == book.record.ext {
+                continue;
+            }
+            let other = other as u32;
+            let candidate = self.book(other);
+            let format = candidate.format();
+            if !formats.contains(&format) && candidate.title().to_lowercase() == title {
+                formats.push(format);
+                found.push(other);
+            }
+        }
+        found
+    }
+
     fn text(&self, span: Span) -> &str {
         &self.text[span.start as usize..(span.start + span.len) as usize]
     }
@@ -170,6 +191,11 @@ impl<'a> Book<'a> {
 
     pub fn ext(&self) -> &'a str {
         self.catalog.exts.get(self.record.ext as usize)
+    }
+
+    /// `FB2`, `PDF`.
+    pub fn format(&self) -> String {
+        self.ext().to_uppercase()
     }
 
     pub fn entry_name(&self) -> String {

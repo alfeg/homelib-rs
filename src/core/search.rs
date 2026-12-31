@@ -479,7 +479,7 @@ fn sort_text(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::inpx::parse_row;
+    use crate::core::inpx::{Layout, parse_row};
 
     /// authors, genres, title, series, number, date, lang
     type Sample = [&'static str; 7];
@@ -490,7 +490,7 @@ mod tests {
         for (i, [authors, genres, title, series, no, date, lang]) in rows.iter().enumerate() {
             let file = i.to_string();
             let line = [*authors, genres, title, series, no, &file, "10", &file, "0", "fb2", date, lang];
-            builder.push(&parse_row(&line.join("\x04")).unwrap());
+            builder.push(&parse_row(&line.join("\x04"), &Layout::default()).unwrap());
         }
         builder.finish(String::new())
     }

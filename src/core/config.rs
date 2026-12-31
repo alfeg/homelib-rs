@@ -21,7 +21,8 @@ pub struct Config {
     pub server_mode: ServerMode,
     pub server_url: String,
     pub magnet: String,
-    /// Optional corrected INPX used instead of the one in the torrent.
+    /// Optional INPX used instead of the one in the torrent: a file, or the magnet link of another torrent
+    /// when the one with the books has none.
     pub inpx_path: String,
     pub download_dir: PathBuf,
     pub dark: bool,
@@ -73,6 +74,34 @@ impl Config {
         fs::rename(&temporary, &path).with_context(|| format!("Не удалось сохранить {}", path.display()))
     }
 
+    fn inpx_magnet(&self) -> Option<&str> {
+        let inpx = self.inpx_path.trim();
+        inpx.get(..7).is_some_and(|start| start.eq_ignore_ascii_case("magnet:")).then_some(inpx)
+    }
+
+    /// Whether the catalogue comes from another torrent than the books.
+    pub fn has_separate_catalog(&self) -> bool {
+        self.inpx_magnet().is_some()
+    }
+
+    /// The torrent with the catalogue. `None` when the catalogue is a file.
+    pub fn catalog_magnet(&self) -> Option<&str> {
+        let own = Some(self.magnet.as_str()).filter(|magnet| !magnet.is_empty());
+        self.inpx_magnet().or(own.filter(|_| self.inpx_path.trim().is_empty()))
+    }
+
+    /// The same library with a newer catalogue.
+    pub fn with_catalog_magnet(&self, magnet: String) -> Self {
+        let mut config = self.clone();
+        *if self.has_separate_catalog() { &mut config.inpx_path } else { &mut config.magnet } = magnet;
+        config
+    }
+
+    /// Whether anything has to come from a torrent.
+    pub fn needs_server(&self) -> bool {
+        !self.magnet.is_empty() || self.has_separate_catalog()
+    }
+
     pub fn info_hash(&self) -> Result<String> {
         parse_info_hash(&self.magnet)
     }
@@ -112,6 +141,28 @@ pub fn data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_catalogue_is_in_the_torrent_a_file_or_another_torrent() {
+        let config = |magnet: &str, inpx: &str| Config {
+            magnet: magnet.into(),
+            inpx_path: inpx.into(),
+            ..Default::default()
+        };
+        let own = config("magnet:?a", "");
+        assert_eq!((own.catalog_magnet(), own.needs_server()), (Some("magnet:?a"), true));
+        assert_eq!(own.with_catalog_magnet("magnet:?c".into()).magnet, "magnet:?c");
+
+        let file = config("magnet:?a", "D:\\книги.inpx");
+        assert_eq!((file.catalog_magnet(), file.needs_server()), (None, true));
+        assert!(!config("", "D:\\книги.inpx").needs_server());
+
+        let other = config("magnet:?a", " Magnet:?b ");
+        assert_eq!(other.catalog_magnet(), Some("Magnet:?b"));
+        let newer = other.with_catalog_magnet("magnet:?c".into());
+        assert_eq!((newer.magnet.as_str(), newer.inpx_path.as_str()), ("magnet:?a", "magnet:?c"));
+        assert!(config("", "magnet:?b").needs_server());
+    }
 
     #[test]
     fn info_hash_is_read_from_plain_and_escaped_magnets() {

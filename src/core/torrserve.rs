@@ -112,6 +112,9 @@ pub struct Client {
     base: String,
 }
 
+/// How long a torrent may stay unknown after it was added.
+const ADD_AGAIN: Duration = Duration::from_secs(15);
+
 /// HTTP settings with the TLS and the certificates of the operating system.
 pub fn http_config() -> ConfigBuilder<AgentScope> {
     let tls =
@@ -193,11 +196,16 @@ impl Client {
         job: &Job,
     ) -> Result<Vec<TorrentFile>> {
         // Adding a torrent the server already has would rename it, so it is only looked up.
-        if self.torrents(json!({ "action": "get", "hash": hash })).is_err() {
+        let add = || {
             self.torrents(json!({
                 "action": "add", "link": magnet, "title": "HomeLib", "save_to_db": save,
-            }))?;
+            }))
+        };
+        if self.torrents(json!({ "action": "get", "hash": hash })).is_err() {
+            add()?;
         }
+        let mut asked = Instant::now();
+        let mut known = false;
         let started = Instant::now();
         loop {
             job.check()?;
@@ -212,8 +220,16 @@ impl Client {
                     return Ok(files);
                 }
                 job.stage(format!("Поиск раздачи: пиров {active} из {total}"));
+                known = true;
             } else {
                 self.echo()?;
+                // TorrServe forgets a torrent whose peers did not answer in 90 seconds. The next
+                // attempt often succeeds, but only if somebody asks for it.
+                if known || asked.elapsed() > ADD_AGAIN {
+                    add()?;
+                    asked = Instant::now();
+                    known = false;
+                }
             }
             job.sleep(Duration::from_secs(1))?;
         }
@@ -425,6 +441,60 @@ pub(crate) mod tests {
             assert_eq!(files, [TorrentFile { id: 7, path: "a.zip".into(), length: 5 }], "{text}");
         }
         assert!(serde_json::from_str::<Torrent>(r#"{"data":"junk"}"#).unwrap().files().is_empty());
+    }
+
+    /// Gives up on the torrent once, as TorrServe does after 90 seconds without peers.
+    fn forgetful() -> (String, Arc<Mutex<usize>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let added = Arc::new(Mutex::new(0));
+        let count = added.clone();
+        std::thread::spawn(move || {
+            let mut asked = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut head, mut length) = (String::new(), 0);
+                while !head.ends_with("\r\n\r\n") && reader.read_line(&mut head).unwrap() > 0 {}
+                for line in head.to_ascii_lowercase().lines() {
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let mut added = count.lock().unwrap();
+                let (status, reply) = if head.starts_with("GET /echo") {
+                    (200, "MatriX.test")
+                } else if String::from_utf8_lossy(&body).contains(r#""add""#) {
+                    *added += 1;
+                    asked = 0;
+                    (200, "{}")
+                } else {
+                    asked += 1;
+                    match (*added, asked) {
+                        (1, 1) => (200, "{}"),
+                        (2, _) => (200, r#"{"file_stats":[{"id":1,"path":"a.zip","length":5}]}"#),
+                        _ => (404, ""),
+                    }
+                };
+                let length = reply.len();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{reply}"
+                );
+            }
+        });
+        (url, added)
+    }
+
+    #[test]
+    fn a_torrent_the_server_gave_up_on_is_added_again() {
+        let (url, added) = forgetful();
+        let client = Client::new(&url).unwrap();
+        let timeout = Some(Duration::from_secs(8));
+        let files = client.open("magnet:?x", "h", false, timeout, &Job::default()).unwrap();
+        assert_eq!((files.len(), *added.lock().unwrap()), (1, 2));
     }
 
     #[test]

@@ -195,7 +195,7 @@ impl App {
         self.may_download = true;
         let same_server =
             (old.server_mode, &old.server_url) == (self.config.server_mode, &self.config.server_url);
-        if !same_server || self.config.magnet.is_empty() {
+        if !same_server || !self.config.needs_server() {
             self.disconnect_in_background(cx);
         }
         self.open(window, cx);
@@ -256,7 +256,7 @@ impl App {
     }
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.config.magnet.is_empty() || matches!(self.connection, Connection::Ready(_)) {
+        if !self.config.needs_server() || matches!(self.connection, Connection::Ready(_)) {
             return;
         }
         if let Connection::Connecting(job) = &self.connection {
@@ -306,15 +306,15 @@ impl App {
     /// Fetches the catalogue `config` names. Its link is kept only once that works.
     fn fetch(&mut self, config: Config, server: Arc<Server>, window: &mut Window, cx: &mut Context<Self>) {
         let job = self.job.clone();
-        let magnet = config.magnet.clone();
+        let (magnet, inpx) = (config.magnet.clone(), config.inpx_path.clone());
         self.open_task = Some(cx.spawn_in(window, async move |this, cx| {
             let catalog = cx.background_spawn(async move { library::fetch(&config, &server, &job) }).await;
             this.update_in(cx, |this, window, cx| {
                 this.refreshing = false;
                 match catalog {
                     Ok(catalog) => {
-                        if this.config.magnet != magnet {
-                            this.config.magnet = magnet;
+                        if (&this.config.magnet, &this.config.inpx_path) != (&magnet, &inpx) {
+                            (this.config.magnet, this.config.inpx_path) = (magnet, inpx);
                             this.save_config(window, cx);
                         }
                         this.show_library(catalog, window, cx)
@@ -327,11 +327,12 @@ impl App {
     }
 
     fn ask_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self.config.catalog_magnet().map(str::to_owned) else { return };
         let app = cx.weak_entity();
         let accept = move |magnet: String, window: &mut Window, cx: &mut gpui_kit::App| {
             app.update(cx, |this, cx| this.refresh(magnet, window, cx)).ok();
         };
-        refresh::ask(self.config.magnet.clone(), accept, window, cx);
+        refresh::ask(current, self.config.has_separate_catalog(), accept, window, cx);
     }
 
     /// Fetches the catalogue from the torrent while the current one stays usable.
@@ -340,7 +341,7 @@ impl App {
             let server = server.clone();
             self.job = Job::default();
             self.refreshing = true;
-            self.fetch(Config { magnet, ..self.config.clone() }, server, window, cx);
+            self.fetch(self.config.with_catalog_magnet(magnet), server, window, cx);
             cx.notify();
         }
     }
@@ -397,12 +398,13 @@ impl App {
             return;
         }
         let server = match &self.connection {
-            Connection::Ready(server) => server.clone(),
+            // The server may be there only for the catalogue.
+            Connection::Ready(server) if !self.config.magnet.is_empty() => server.clone(),
             Connection::Connecting(_) => {
                 window.push_notification("TorrServe ещё запускается, попробуйте через несколько секунд", cx);
                 return;
             }
-            Connection::Off => {
+            Connection::Off | Connection::Ready(_) => {
                 window.push_notification("Чтобы скачивать книги, укажите magnet-ссылку в настройках", cx);
                 return;
             }
@@ -568,7 +570,7 @@ impl App {
                     .label("Обновить каталог")
                     .tooltip("Скачать каталог из новой раздачи или заново из этой")
                     .loading(self.refreshing)
-                    .disabled(!ready || self.refreshing || !self.config.inpx_path.is_empty())
+                    .disabled(!ready || self.refreshing || self.config.catalog_magnet().is_none())
                     .on_click(cx.listener(|this, _, window, cx| this.ask_refresh(window, cx))),
             )
             .when(self.refreshing, |bar| {

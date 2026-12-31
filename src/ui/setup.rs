@@ -24,7 +24,7 @@ use gpui_kit::{
 };
 
 use crate::core::{
-    config::{Config, ServerMode},
+    config::{Config, ServerMode, parse_info_hash},
     library, server,
     torrserve::Client,
 };
@@ -131,9 +131,13 @@ impl Setup {
             0 if config.magnet.is_empty() && config.inpx_path.is_empty() => {
                 Some("Вставьте magnet-ссылку библиотеки".to_owned())
             }
-            0 if !config.magnet.is_empty() => config.info_hash().err().map(|e| e.to_string()),
-            // Without a magnet no server is used.
-            SERVER_STEP if config.magnet.is_empty() => None,
+            0 => [Some(config.magnet.as_str()).filter(|magnet| !magnet.is_empty()), config.catalog_magnet()]
+                .into_iter()
+                .flatten()
+                .find_map(|magnet| parse_info_hash(magnet).err())
+                .map(|e| e.to_string()),
+            // Without a torrent no server is used.
+            SERVER_STEP if !config.needs_server() => None,
             SERVER_STEP if self.mode.is_none() => Some("Выберите, какой TorrServe использовать".to_owned()),
             SERVER_STEP if config.server_mode == ServerMode::Existing => {
                 Client::new(&config.server_url).err().map(|e| e.to_string())
@@ -165,12 +169,12 @@ impl Setup {
             // Moves on once the server has answered.
             self.check(true, cx);
         } else {
-            self.go(if config.magnet.is_empty() { LAST_STEP } else { step + 1 }, cx);
+            self.go(if !config.needs_server() { LAST_STEP } else { step + 1 }, cx);
         }
     }
 
     fn back(&mut self, step: usize, cx: &mut Context<Self>) {
-        self.go(if self.config(cx).magnet.is_empty() { 0 } else { step - 1 }, cx);
+        self.go(if !self.config(cx).needs_server() { 0 } else { step - 1 }, cx);
     }
 
     fn go(&mut self, step: usize, cx: &mut Context<Self>) {
@@ -317,7 +321,7 @@ impl Setup {
     /// Everything that happens after the last button, downloads first of all.
     fn plan(&self, config: &Config) -> Vec<String> {
         let mut plan = Vec::new();
-        if !config.magnet.is_empty() {
+        if config.needs_server() {
             plan.push(match (config.server_mode, self.download_mb) {
                 (ServerMode::Existing, _) => format!("Подключится к TorrServe {}", config.server_url),
                 (ServerMode::Managed, None) => {
@@ -330,12 +334,12 @@ impl Setup {
                 ),
             });
         }
-        plan.push(if !config.inpx_path.is_empty() {
+        plan.push(if config.catalog_magnet().is_none() {
             format!("Откроет список книг {}", config.inpx_path)
         } else if library::is_cached(config) {
             "Откроет уже скачанный список книг".to_owned()
         } else {
-            "Скачает из раздачи список книг, около 40 МБ".to_owned()
+            "Скачает из раздачи список книг, обычно до 50 МБ".to_owned()
         });
         if !config.magnet.is_empty() {
             plan.push("Будет скачивать книги только по вашей команде, по одной".to_owned());
@@ -357,8 +361,8 @@ impl Setup {
                 )
                 .child(
                     Field::new()
-                        .label("Свой файл INPX")
-                        .description("Исправленный каталог вместо того, что лежит в раздаче.")
+                        .label("Каталог INPX отдельно")
+                        .description("Если каталога нет в самой раздаче: magnet-ссылка другой раздачи или файл на диске.")
                         .child(self.render_picker(false, cx)),
                 );
         }
@@ -389,10 +393,9 @@ impl Setup {
 
     fn render_buttons(&self, config: &Config, cx: &mut Context<Self>) -> Div {
         // The last button is the consent to download, so it says so.
-        let server = !config.magnet.is_empty()
-            && config.server_mode == ServerMode::Managed
-            && self.download_mb.is_some();
-        let list = config.inpx_path.is_empty() && !library::is_cached(config);
+        let server =
+            config.needs_server() && config.server_mode == ServerMode::Managed && self.download_mb.is_some();
+        let list = config.catalog_magnet().is_some() && !library::is_cached(config);
         let (left, right) = match self.step {
             None => (
                 Some(

@@ -22,7 +22,8 @@ use super::{
 const DIRECTORY_BLOCKS: u64 = if cfg!(test) { 4 } else { 32 };
 
 /// Nobody watches or cancels a book download, so it must not wait for peers forever.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+/// A rare torrent took almost six minutes to be found.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// What is needed to fetch a book, detached from the catalogue.
 #[derive(Clone, Debug)]

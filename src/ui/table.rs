@@ -237,18 +237,20 @@ impl TableDelegate for Books {
                 });
             return h_flex().size_full().items_center().child(button).into_any_element();
         }
-        if column == SERIES
-            && !book.series().is_empty()
-            && let Some(number) = book.series_number()
-        {
-            // The number stays in view when the name does not fit.
+        let note = match column {
+            TITLE if !book.ext().eq_ignore_ascii_case("fb2") => Some((book.title(), book.format())),
+            SERIES if !book.series().is_empty() => {
+                book.series_number().map(|number| (book.series(), format!("#{number}")))
+            }
+            _ => None,
+        };
+        if let Some((text, note)) = note {
+            // The note stays in view when the text does not fit.
             return h_flex()
                 .w_full()
                 .gap_1()
-                .child(div().min_w_0().truncate().child(book.series().to_owned()))
-                .child(
-                    div().flex_shrink_0().text_color(cx.theme().muted_foreground).child(format!("#{number}")),
-                )
+                .child(div().min_w_0().truncate().child(text.to_owned()))
+                .child(div().flex_shrink_0().text_color(cx.theme().muted_foreground).child(note))
                 .into_any_element();
         }
         let text = Self::cell(&book, column);
@@ -296,6 +298,19 @@ impl TableDelegate for Books {
                 .disabled(self.fetching.contains(&id))
                 .on_click(emit(BrowserEvent::Open)),
         );
+        for other in self.catalog.other_formats(id) {
+            let book = self.catalog.book(other);
+            let action =
+                if self.is_saved(&book) { "Открыть" } else { "Скачать и открыть" };
+            let browser = self.browser.clone();
+            menu = menu.item(
+                PopupMenuItem::new(format!("{action} {}, {}", book.format(), size_label(book.size())))
+                    .disabled(self.fetching.contains(&other))
+                    .on_click(move |_, _, cx| {
+                        browser.update(cx, |_, cx| cx.emit(BrowserEvent::Open(other))).ok();
+                    }),
+            );
+        }
         if saved {
             menu = menu.item(PopupMenuItem::new("Показать в папке").on_click(emit(BrowserEvent::Reveal)));
         }

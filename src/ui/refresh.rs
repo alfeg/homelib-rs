@@ -17,9 +17,11 @@ use gpui_kit::{
 
 use crate::core::config::parse_info_hash;
 
-/// Calls `accept` with the link to use, which is `current` when no other one is given.
+/// Calls `accept` with the link to use, which is `current` when no other one is given. `separate` tells that
+/// the books are in another torrent.
 pub fn ask(
     current: String,
+    separate: bool,
     accept: impl Fn(String, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -61,6 +63,11 @@ pub fn ask(
                         "Новые книги выходят в новой раздаче. Скопируйте её magnet-ссылку на торрент-трекере и вставьте \
                          сюда. Текущий каталог останется, пока не скачается новый.",
                     ))
+                    .when(separate, |el| {
+                        el.child(div().text_sm().text_color(muted).child(
+                            "Здесь меняется только раздача с каталогом. Раздача с книгами указана в настройках.",
+                        ))
+                    })
                     .child(v_flex().gap_1().child(label("Сейчас")).child(
                         Input::new(&shown).readonly(true).aria_label("Текущая magnet-ссылка"),
                     ))
