@@ -11,3 +11,4 @@ pub mod progress;
 pub mod search;
 pub mod server;
 pub mod torrserve;
+pub mod update;

@@ -7,6 +7,7 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, IconName, Sizable as _, Theme, ThemeMode, WindowExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
+        link::Link,
         notification::Notification,
         progress::Progress as ProgressBar,
         status_bar::StatusBar,
@@ -29,6 +30,7 @@ use crate::core::{
     library,
     progress::Job,
     server::{self, Server},
+    update,
 };
 
 enum Screen {
@@ -61,6 +63,8 @@ pub struct App {
     /// Dropping a task abandons its result, so replacing one is enough to supersede it.
     open_task: Option<Task<()>>,
     connect_task: Option<Task<()>>,
+    /// A newer version of HomeLib, once one is found.
+    update: Option<SharedString>,
     _ticker: Task<()>,
     _quit: Subscription,
 }
@@ -101,6 +105,7 @@ impl App {
             refreshing: false,
             open_task: None,
             connect_task: None,
+            update: None,
             _ticker: ticker,
             _quit: quit,
         };
@@ -109,8 +114,26 @@ impl App {
             this.show_setup_as(setup::Mode::FirstRun, error, window, cx);
         } else {
             this.open(window, cx);
+            // Not on first run: nothing goes online before the user agrees to it.
+            this.check_for_update(cx);
         }
         this
+    }
+
+    fn check_for_update(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_spawn(async { update::check(update::CURRENT) }).await;
+            this.update(cx, |this, cx| match found {
+                Ok(version) => {
+                    this.update = version.map(Into::into);
+                    cx.notify();
+                }
+                // The library works offline, so this is not worth a message.
+                Err(e) => log::info!("update check: {e:#}"),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn is_busy(&self) -> bool {
@@ -156,7 +179,7 @@ impl App {
     }
 
     fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let about = cx.new(|_| About::new());
+        let about = cx.new(|_| About::new(self.update.clone()));
         let events = cx.subscribe_in(&about, window, |this, _, _: &about::Close, _, cx| {
             this.screen = Screen::Library;
             cx.notify();
@@ -511,6 +534,9 @@ impl App {
                     )
                 },
             )
+            .when_some(self.update.clone(), |bar, version| {
+                bar.right(Link::new("update").href(update::PAGE).child(format!("Доступна версия {version}")))
+            })
             .right(
                 Button::new("refresh")
                     .ghost()

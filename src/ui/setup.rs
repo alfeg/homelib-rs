@@ -340,6 +340,7 @@ impl Setup {
         if !config.magnet.is_empty() {
             plan.push("Будет скачивать книги только по вашей команде, по одной".to_owned());
         }
+        plan.push("При следующих запусках будет узнавать на GitHub, нет ли новой версии HomeLib".to_owned());
         plan
     }
 

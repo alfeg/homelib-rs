@@ -9,7 +9,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::core::server;
+use crate::core::{server, update};
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// Made by `tools/licenses.py`.
@@ -19,14 +19,16 @@ pub struct Close;
 
 pub struct About {
     lines: Vec<&'static str>,
+    /// A newer version of HomeLib, if one is known.
+    update: Option<SharedString>,
     scroll: UniformListScrollHandle,
 }
 
 impl EventEmitter<Close> for About {}
 
 impl About {
-    pub fn new() -> Self {
-        Self { lines: LICENSES.lines().collect(), scroll: UniformListScrollHandle::new() }
+    pub fn new(update: Option<SharedString>) -> Self {
+        Self { lines: LICENSES.lines().collect(), update, scroll: UniformListScrollHandle::new() }
     }
 }
 
@@ -62,7 +64,14 @@ impl Render for About {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(format!("HomeLib {}", env!("CARGO_PKG_VERSION")))
+                    .child(format!("HomeLib {}", update::CURRENT))
+                    .children(self.update.clone().map(|version| {
+                        h_flex().child(
+                            Link::new("update")
+                                .href(update::PAGE)
+                                .child(format!("Доступна версия {version}")),
+                        )
+                    }))
                     .child(h_flex().child(Link::new("repository").href(REPOSITORY).child(REPOSITORY))),
             )
             .child(

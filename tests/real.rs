@@ -3,6 +3,7 @@
 //!
 //! ```sh
 //! HOMELIB_TEST_INPX=path.inpx cargo test --release --test real catalog -- --ignored --nocapture
+//! cargo test --test real update -- --ignored --nocapture
 //! HOMELIB_HOME=empty-dir HOMELIB_TEST_MAGNET=magnet:?... cargo test --test real torrent -- --ignored --nocapture
 //! ```
 
@@ -15,6 +16,7 @@ use homelib::core::{
     progress::Job,
     search::{Query, SortKey, search},
     server::Server,
+    update,
 };
 
 fn timed<T>(name: &str, work: impl FnOnce() -> T) -> T {
@@ -50,6 +52,14 @@ fn catalog() {
     for sort in [SortKey::Title, SortKey::Series, SortKey::Date] {
         timed(&format!("sort {sort:?}"), || search(&catalog, &Query { sort, ..Default::default() }));
     }
+}
+
+#[test]
+#[ignore = "needs the network"]
+fn update() {
+    let latest = timed("check", || update::check("0.0.0")).unwrap().expect("there are releases");
+    println!("latest is {latest}");
+    assert_eq!(update::check(&latest).unwrap(), None);
 }
 
 #[test]
