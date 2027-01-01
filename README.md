@@ -24,6 +24,18 @@
 Если каталога INPX нет в раздаче с книгами, вставьте в настройках в поле «Каталог INPX отдельно» magnet-ссылку
 раздачи, где он лежит, или выберите файл на диске.
 
+## Установка в Linux
+
+| Файл | Как поставить |
+|---|---|
+| `.rpm`: Fedora, Nobara | `sudo dnf install ./HomeLib-*.rpm` |
+| `.deb`: Ubuntu, Debian | `sudo apt install ./HomeLib-*.deb` |
+| `.tar.gz`: остальные | Распаковать и запустить `homelib` |
+
+Пакеты сами добавляют HomeLib в меню приложений. Для архива это делает `install.sh`, без него у окна не будет иконки.
+Программа остаётся в той же папке: если перенести её, запустите `install.sh` ещё раз. `install.sh --remove` убирает
+HomeLib из меню.
+
 ## Фильтры в заголовках таблицы
 
 Действуют вместе с общим поиском и фильтрами слева.
@@ -46,17 +58,23 @@
 
 ## Сборка
 
-Нужны Rust (версия закреплена в `rust-toolchain.toml`) и, в Windows, Visual Studio с C++.
+Нужны Rust (версия закреплена в `rust-toolchain.toml`) и, в Windows, Visual Studio с C++. В Ubuntu и Debian:
+
+```sh
+sudo apt install build-essential pkg-config libssl-dev libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
+```
 
 ```sh
 cargo run --release
 ```
 
+Portable собирается с `--features portable`.
+
 ## Выпуск версии
 
 Поднимите `version` в `Cargo.toml`, соберите проект, чтобы обновился `Cargo.lock`, опишите версию в
-`CHANGELOG.md` и отправьте тег с тем же номером. GitHub Actions проверит код тестами и опубликует релиз с exe
-для Windows, установщиком и этим описанием. Тот же процесс можно запустить вручную в разделе Actions: он
+`CHANGELOG.md` и отправьте тег с тем же номером. GitHub Actions проверит код тестами и опубликует релиз с Portable
+и установщиком для Windows, пакетами и архивом для Linux и этим описанием. Тот же процесс можно запустить вручную в разделе Actions: он
 только соберёт файлы, без релиза.
 
 ```sh
@@ -65,15 +83,17 @@ git push origin main v0.1.1
 ```
 
 После изменения зависимостей обновите список лицензий: `python tools/licenses.py`. Установщик описан в
-`installer/homelib.iss` и собирается с помощью [Inno Setup](https://jrsoftware.org/isinfo.php).
+`installer/homelib.iss` и собирается с помощью [Inno Setup](https://jrsoftware.org/isinfo.php), пакеты для Linux — в
+`installer/linux/nfpm.yaml`, их собирает [nfpm](https://nfpm.goreleaser.com).
 
 ## Где лежат файлы
 
-| Что | Windows |
-|---|---|
-| Настройки | `%APPDATA%\homelib-rs\config.json` |
-| Каталог и TorrServe | `%LOCALAPPDATA%\homelib-rs` |
-| Книги | `Загрузки\HomeLib`, меняется в настройках |
+| Что | Windows, Setup | Windows, Portable | Linux |
+|---|---|---|---|
+| Настройки | `%APPDATA%\homelib-rs\config.json` | `HomeLib-data\config.json` рядом с exe | `~/.config/homelib-rs/config.json` |
+| Каталог и TorrServe | `%LOCALAPPDATA%\homelib-rs` | `HomeLib-data` рядом с exe | `~/.local/share/homelib-rs` |
+
+Книги везде попадают в `Загрузки/HomeLib`, папка меняется в настройках.
 
 Переменная `HOMELIB_HOME` переносит настройки, каталог и TorrServe в указанную папку.
 

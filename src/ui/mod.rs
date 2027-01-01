@@ -27,6 +27,8 @@ pub fn run() {
                 cx,
             ))),
             window_min_size: Some(size(px(860.), px(520.))),
+            // Linux finds the icon by this name, see installer/linux/install.sh.
+            app_id: cfg!(target_os = "linux").then(|| "io.github.alfeg.homelib".into()),
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| app::App::new(window, cx)))

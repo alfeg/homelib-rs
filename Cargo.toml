@@ -1,6 +1,6 @@
 [package]
 name = "homelib"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 rust-version = "1.101"
 description = "Standalone desktop client for INPX book libraries distributed over BitTorrent"
@@ -20,6 +20,8 @@ required-features = ["ui"]
 default = ["ui"]
 # The window. Tests do not need it, and without it they build many times faster.
 ui = ["dep:gpui-kit"]
+# Settings, catalogue and TorrServe stay next to the exe. Only the portable release is built with it.
+portable = []
 # In-process UI driver (scripted input, screenshots). Debug builds only.
 driver = ["ui", "gpui-kit/driver"]
 

@@ -15,43 +15,67 @@ env:
 
 jobs:
   test:
-    runs-on: windows-latest
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Without the window, which the build job compiles anyway.
       - run: cargo test --locked --no-default-features
 
-  build:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: The version is the same in the tag, Cargo.toml and CHANGELOG.md
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          [ "$GITHUB_REF_TYPE" = tag ] || exit 0
+          [ "$TAG" = "v$version" ] || { echo "::error::Tag $TAG, but Cargo.toml has $version"; exit 1; }
+          grep -qxF "## $version" CHANGELOG.md || { echo "::error::No $version in CHANGELOG.md"; exit 1; }
+
+  # Two programs: the portable one keeps its files next to the exe.
+  windows:
+    needs: version
+    strategy:
+      matrix:
+        edition: [Setup, Portable]
     runs-on: windows-latest
     timeout-minutes: 90
     defaults:
       run:
         shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: The version is the same in the tag, Cargo.toml and CHANGELOG.md
-        run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-          [ "$GITHUB_REF_TYPE" = tag ] || exit 0
-          [ "$TAG" = "v$version" ] || { echo "::error::Tag $TAG, but Cargo.toml has $version"; exit 1; }
-          grep -qxF "## $version" CHANGELOG.md || { echo "::error::No $version in CHANGELOG.md"; exit 1; }
 
       - name: The list of licenses is up to date
         run: python tools/licenses.py --check
 
-      - run: cargo build --release --locked
+      - run: cargo build --release --locked ${{ matrix.edition == 'Portable' && '--features portable' || '' }}
 
-      - name: Package
+      - name: Package the portable exe
+        if: matrix.edition == 'Portable'
         run: |
           mkdir dist
           cp target/release/homelib.exe "dist/HomeLib-$VERSION-windows-x64-Portable.exe"
+
+      - name: Package the installer
+        if: matrix.edition == 'Setup'
+        run: |
           MSYS_NO_PATHCONV=1 "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" /Q "/DVersion=$VERSION" installer/homelib.iss
-          cd dist && sha256sum *.exe | tee SHA256SUMS.txt
 
       - name: The installer installs and uninstalls
+        if: matrix.edition == 'Setup'
         shell: pwsh
         run: |
           $app = "$env:LOCALAPPDATA\Programs\HomeLib"
@@ -63,12 +87,64 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist
+          name: windows-${{ matrix.edition }}
+          path: dist
+          if-no-files-found: error
+
+  linux:
+    needs: version
+    runs-on: ubuntu-latest
+    # The program needs at least the glibc it was built with, so an old system reaches more users.
+    container: ubuntu:22.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Tools and libraries
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config \
+            libssl-dev libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - run: cargo build --release --locked
+
+      # An archive, because a downloaded file loses the right to be executed.
+      - name: Package
+        run: |
+          mkdir dist
+          cp target/release/homelib installer/linux/
+          chmod +x installer/linux/install.sh
+          tar -C installer/linux -czf "dist/HomeLib-$VERSION-linux-x64.tar.gz" \
+            homelib homelib.png install.sh io.github.alfeg.homelib.desktop
+
+      - name: Package .deb and .rpm
+        run: |
+          curl -sSfLo nfpm.tar.gz https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz
+          echo "494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  nfpm.tar.gz" | sha256sum -c
+          tar xzf nfpm.tar.gz nfpm
+          ./nfpm package -f installer/linux/nfpm.yaml -p deb -t "dist/HomeLib-$VERSION-linux-x64.deb"
+          ./nfpm package -f installer/linux/nfpm.yaml -p rpm -t "dist/HomeLib-$VERSION-linux-x64.rpm"
+
+      - name: The .deb installs
+        run: |
+          apt-get install -y --no-install-recommends "./dist/HomeLib-$VERSION-linux-x64.deb"
+          ! ldd /usr/bin/homelib | grep "not found"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
           path: dist
           if-no-files-found: error
 
   publish:
-    needs: [test, build]
+    needs: [test, windows, linux]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -78,8 +154,10 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
           path: dist
+          merge-multiple: true
+
+      - run: cd dist && sha256sum * | tee ../SHA256SUMS.txt && mv ../SHA256SUMS.txt .
 
       - env:
           GH_TOKEN: ${{ github.token }}

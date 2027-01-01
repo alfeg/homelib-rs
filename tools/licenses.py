@@ -1,4 +1,4 @@
-"""Collects the licenses of the libraries inside homelib.exe into assets/licenses.txt.
+"""Collects the licenses of the libraries inside the program into assets/licenses.txt.
 
 Run it after changing dependencies. With --check it only fails when the file is out of date.
 """
@@ -14,7 +14,7 @@ import textwrap
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUTPUT = ROOT / "assets" / "licenses.txt"
 WIDTH = 100
-TARGET = "x86_64-pc-windows-msvc"
+TARGETS = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 
 MIT = """MIT License
 
@@ -37,8 +37,14 @@ OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWA
 
 
 def linked_packages():
+    """Packages of every released platform. Asked together, cargo adds some that none of them has."""
+    packages = {p["id"]: p for target in TARGETS for p in linked_packages_for(target)}
+    return sorted(packages.values(), key=lambda p: (p["name"], p["version"]))
+
+
+def linked_packages_for(target):
     """Packages compiled into the program: no build scripts, no macros, no test tools."""
-    command = ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET]
+    command = ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target]
     data = json.loads(subprocess.run(command, cwd=ROOT, capture_output=True, check=True).stdout)
     packages = {p["id"]: p for p in data["packages"]}
     nodes = {n["id"]: n for n in data["resolve"]["nodes"]}
@@ -52,7 +58,7 @@ def linked_packages():
         queue += [
             d["pkg"] for d in nodes[current]["deps"] if any(k["kind"] is None for k in d["dep_kinds"])
         ]
-    return sorted((packages[i] for i in seen - {root}), key=lambda p: (p["name"], p["version"]))
+    return [packages[i] for i in seen - {root}]
 
 
 def license_files(package):

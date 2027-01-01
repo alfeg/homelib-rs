@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=HomeLib
+Comment=Поиск и скачивание книг
+Exec=homelib
+Icon=io.github.alfeg.homelib
+StartupWMClass=io.github.alfeg.homelib
+Categories=Office;

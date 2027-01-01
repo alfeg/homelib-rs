@@ -1,6 +1,9 @@
 //! Settings file and the directories the application owns.
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -68,7 +71,8 @@ impl Config {
 
     pub fn save(&self) -> Result<()> {
         let path = config_file();
-        fs::create_dir_all(path.parent().unwrap())?;
+        let folder = path.parent().unwrap();
+        fs::create_dir_all(folder).with_context(|| format!("Не удалось создать {}", folder.display()))?;
         let temporary = path.with_extension("tmp");
         fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
         fs::rename(&temporary, &path).with_context(|| format!("Не удалось сохранить {}", path.display()))
@@ -123,9 +127,16 @@ pub fn parse_info_hash(magnet: &str) -> Result<String> {
     bail!("Некорректная magnet-ссылка: нужен вид magnet:?xt=urn:btih:<40 символов>")
 }
 
-/// `HOMELIB_HOME` moves every file the application owns, for portable use and for tests.
+/// One folder for every file the application owns: `HOMELIB_HOME`, or the one next to a portable exe.
+/// `None` when they belong in the user's profile.
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOMELIB_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+    let chosen = std::env::var_os("HOMELIB_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    chosen.or_else(|| cfg!(feature = "portable").then(|| portable_home(std::env::current_exe().ok())))
+}
+
+/// A folder of its own, because the exe is often started right from the downloads.
+fn portable_home(exe: Option<PathBuf>) -> PathBuf {
+    exe.as_deref().and_then(Path::parent).unwrap_or(Path::new(".")).join("HomeLib-data")
 }
 
 fn config_file() -> PathBuf {
@@ -162,6 +173,12 @@ mod tests {
         let newer = other.with_catalog_magnet("magnet:?c".into());
         assert_eq!((newer.magnet.as_str(), newer.inpx_path.as_str()), ("magnet:?a", "magnet:?c"));
         assert!(config("", "magnet:?b").needs_server());
+    }
+
+    #[test]
+    fn portable_files_are_next_to_the_exe_whatever_its_name() {
+        let folder = Path::new("books").join("app");
+        assert_eq!(portable_home(Some(folder.join("renamed.exe"))), folder.join("HomeLib-data"));
     }
 
     #[test]
