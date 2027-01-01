@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -231,20 +231,22 @@ fn free_port() -> Result<u16> {
 }
 
 /// A port for other peers, free for both TCP and UDP. Left alone, TorrServe takes any free TCP port and
-/// exits if UDP cannot have the same one. Windows reserves whole blocks of UDP ports, for Hyper-V for
-/// example, and hands out TCP ports in order, so a few attempts in a row can all fail.
+/// exits if UDP cannot have the same one.
 fn peer_port() -> Result<u16> {
-    // Rejected ports stay taken until the end, so that the system offers new ones.
-    let mut rejected = Vec::new();
-    for _ in 0..100 {
-        let udp = UdpSocket::bind("0.0.0.0:0")?;
-        let port = udp.local_addr()?.port();
-        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
-            return Ok(port);
-        }
-        rejected.push(udp);
-    }
-    bail!("Не удалось найти свободный порт для TorrServe")
+    let seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_micros();
+    peer_ports(seed)
+        .find(|port| {
+            UdpSocket::bind(("0.0.0.0", *port)).is_ok() && TcpListener::bind(("0.0.0.0", *port)).is_ok()
+        })
+        .context("Не удалось найти свободный порт для TorrServe")
+}
+
+/// Ports to try, far from each other. Windows reserves blocks of hundreds of ports, for Hyper-V for
+/// example, so neighbours fail together. They are below the range it gives to other programs.
+fn peer_ports(seed: u32) -> impl Iterator<Item = u16> {
+    const FIRST: u32 = 20_000;
+    const COUNT: u32 = 29_000;
+    (0..200).map(move |attempt| (FIRST + (seed % COUNT + attempt * 1_009) % COUNT) as u16)
 }
 
 fn start(binary: &Path, dir: &Path, mut port: impl FnMut() -> Result<u16>, job: &Job) -> Result<Server> {
@@ -401,6 +403,20 @@ mod guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_ports_get_past_large_reserved_blocks() {
+        for seed in [0, 5_000, 28_999, 999_999] {
+            let ports: Vec<_> = peer_ports(seed).collect();
+            assert!(ports.iter().all(|port| (20_000..49_000).contains(port)));
+            let distinct: std::collections::HashSet<_> = ports.iter().collect();
+            assert_eq!(distinct.len(), ports.len());
+            // A block of a thousand ports around the first one costs only a few attempts.
+            let outside = ports.iter().position(|port| port.abs_diff(ports[0]) > 1_000).unwrap();
+            assert!(outside <= 3, "{outside}");
+        }
+        assert!(peer_port().is_ok());
+    }
 
     #[test]
     fn only_a_download_with_the_right_hash_is_kept() {
