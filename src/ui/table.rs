@@ -17,7 +17,10 @@ use gpui_kit::{
     *,
 };
 
-use super::browser::{Browser, BrowserEvent};
+use super::{
+    browser::{Browser, BrowserEvent},
+    scaled,
+};
 use crate::core::{
     books,
     catalog::{Book, Catalog},
@@ -54,6 +57,7 @@ const COLUMNS: [ColumnSpec; 8] = [
 ];
 
 pub const HEADER_HEIGHT: f32 = 62.0;
+pub const ROW_HEIGHT: f32 = 32.0;
 
 /// One input per column up to the size, in the order of the columns.
 pub fn filter_inputs(window: &mut Window, cx: &mut App) -> Vec<Entity<InputState>> {
@@ -102,11 +106,12 @@ impl Books {
     }
 }
 
-fn size_label(bytes: u64) -> String {
+pub fn size_label(bytes: u64) -> String {
     match bytes {
         0 => String::new(),
         1..1_000_000 => format!("{} КБ", bytes.div_ceil(1000)),
-        _ => format!("{:.1} МБ", bytes as f64 / 1e6),
+        1_000_000..1_000_000_000 => format!("{:.1} МБ", bytes as f64 / 1e6),
+        _ => format!("{:.1} ГБ", bytes as f64 / 1e9),
     }
 }
 
@@ -119,12 +124,12 @@ impl TableDelegate for Books {
         self.rows.len()
     }
 
-    fn column(&self, index: usize, _: &App) -> Column {
+    fn column(&self, index: usize, cx: &App) -> Column {
         let spec = &COLUMNS[index];
-        let column = Column::new(index.to_string(), spec.name).width(px(spec.width)).movable(false);
+        let column = Column::new(index.to_string(), spec.name).width(scaled(spec.width, cx)).movable(false);
         let column = if spec.sort.is_some() { column.sortable() } else { column };
         match index {
-            TITLE => column.min_width(px(200.)),
+            TITLE => column.min_width(scaled(200., cx)),
             SIZE => column.text_right(),
             ACTION => column.resizable(false).fixed_right(),
             _ => column,
@@ -159,7 +164,7 @@ impl TableDelegate for Books {
         let spec = &COLUMNS[index];
         if index == SIZE {
             // At the height of the names above the filters.
-            return div().flex_1().h(px(HEADER_HEIGHT)).pt_2().child(spec.name).into_any_element();
+            return div().flex_1().h(scaled(HEADER_HEIGHT, cx)).pt_2().child(spec.name).into_any_element();
         }
         let Some(filter) = self.filters.get(index) else {
             let used = self.filters.iter().any(|filter| !filter.read(cx).value().is_empty());
@@ -172,7 +177,7 @@ impl TableDelegate for Books {
             );
             // In line with the filters.
             return v_flex()
-                .h(px(HEADER_HEIGHT))
+                .h(scaled(HEADER_HEIGHT, cx))
                 .pb_2()
                 .justify_end()
                 .when(used, |el| el.child(reset))
@@ -275,8 +280,8 @@ impl TableDelegate for Books {
         &mut self,
         row: usize,
         menu: PopupMenu,
-        _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
         let Some(id) = self.rows.get(row).copied() else { return menu };
         let book = self.catalog.book(id);
@@ -322,6 +327,28 @@ impl TableDelegate for Books {
             menu = menu.item(
                 PopupMenuItem::new(format!("Найти: {author}")).on_click(find(AUTHORS, author.to_owned())),
             );
+        }
+        let authors: Vec<String> =
+            book.authors().split(", ").filter(|name| !name.is_empty()).take(5).map(str::to_owned).collect();
+        let save_author = |author: String, browser: WeakEntity<Browser>| {
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                browser.update(cx, |browser, cx| browser.save_author(&author, cx)).ok();
+            }
+        };
+        const SAVE_AUTHOR: &str = "Скачать все книги автора";
+        if let [author] = &authors[..] {
+            let save = save_author(author.clone(), self.browser.clone());
+            menu = menu.item(PopupMenuItem::new(SAVE_AUTHOR).on_click(save));
+        } else if !authors.is_empty() {
+            let browser = self.browser.clone();
+            let submenu = PopupMenu::build(window, cx, move |mut menu, _, _| {
+                for author in &authors {
+                    let save = save_author(author.clone(), browser.clone());
+                    menu = menu.item(PopupMenuItem::new(author.clone()).on_click(save));
+                }
+                menu
+            });
+            menu = menu.item(PopupMenuItem::submenu(SAVE_AUTHOR, submenu));
         }
         if !book.series().is_empty() {
             menu = menu

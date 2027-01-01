@@ -29,7 +29,11 @@ pub struct Config {
     pub inpx_path: String,
     pub download_dir: PathBuf,
     pub dark: bool,
+    /// Percent, one of [`TEXT_SIZES`].
+    pub text_size: u32,
 }
+
+pub const TEXT_SIZES: [u32; 5] = [100, 115, 130, 150, 175];
 
 impl Default for Config {
     fn default() -> Self {
@@ -40,6 +44,7 @@ impl Default for Config {
             inpx_path: String::new(),
             download_dir: dirs::download_dir().unwrap_or_else(|| PathBuf::from(".")).join("HomeLib"),
             dark: true,
+            text_size: TEXT_SIZES[0],
         }
     }
 }
@@ -76,6 +81,15 @@ impl Config {
         let temporary = path.with_extension("tmp");
         fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
         fs::rename(&temporary, &path).with_context(|| format!("Не удалось сохранить {}", path.display()))
+    }
+
+    /// The next larger or smaller text, `None` at the end of the list.
+    pub fn next_text_size(&self, larger: bool) -> Option<u32> {
+        if larger {
+            TEXT_SIZES.into_iter().find(|size| *size > self.text_size)
+        } else {
+            TEXT_SIZES.into_iter().rev().find(|size| *size < self.text_size)
+        }
     }
 
     fn inpx_magnet(&self) -> Option<&str> {
@@ -173,6 +187,15 @@ mod tests {
         let newer = other.with_catalog_magnet("magnet:?c".into());
         assert_eq!((newer.magnet.as_str(), newer.inpx_path.as_str()), ("magnet:?a", "magnet:?c"));
         assert!(config("", "magnet:?b").needs_server());
+    }
+
+    #[test]
+    fn text_grows_and_shrinks_within_the_list() {
+        let next = |text_size, larger| Config { text_size, ..Default::default() }.next_text_size(larger);
+        assert_eq!((next(100, false), next(100, true)), (None, Some(115)));
+        assert_eq!((next(175, false), next(175, true)), (Some(150), None));
+        // Settings of an older version have no size.
+        assert_eq!(serde_json::from_str::<Config>("{}").unwrap().text_size, 100);
     }
 
     #[test]

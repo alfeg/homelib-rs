@@ -41,7 +41,7 @@ impl Render for About {
             cx.processor(|this, range: Range<usize>, _, _| {
                 // An empty line still needs its height.
                 let line = |i: usize| if this.lines[i].is_empty() { " " } else { this.lines[i] };
-                range.map(|i| div().h(px(18.)).whitespace_nowrap().child(line(i))).collect::<Vec<_>>()
+                range.map(|i| div().h(rems(1.125)).whitespace_nowrap().child(line(i))).collect::<Vec<_>>()
             }),
         )
         .track_scroll(&self.scroll)
@@ -81,10 +81,10 @@ impl Render for About {
                     .text_sm()
                     .text_color(muted)
                     .child(Link::new("torrserve").href(server::HOMEPAGE).child("TorrServe"))
-                    .child(format!(
+                    .child(div().max_w_full().child(format!(
                         "{} не входит в HomeLib. Это отдельная программа под лицензией GPL-3.0.",
                         server::VERSION
-                    )),
+                    ))),
             )
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Лицензии использованных библиотек"))
             .child(

@@ -1,6 +1,11 @@
 //! Owns the settings, the TorrServe connection and the current screen.
 
-use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use gpui_kit::{
     component::{
@@ -11,6 +16,7 @@ use gpui_kit::{
         notification::Notification,
         progress::Progress as ProgressBar,
         status_bar::StatusBar,
+        table::TableState,
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -18,15 +24,17 @@ use gpui_kit::{
 };
 
 use super::{
+    DEFAULT_FONT_SIZE,
     about::{self, About},
     browser::{Browser, BrowserEvent},
-    progress_text, refresh,
+    progress_text, refresh, save_all,
     setup::{self, Setup, SetupEvent},
+    table::Books,
 };
 use crate::core::{
     books,
     catalog::Catalog,
-    config::{Config, ServerMode},
+    config::{Config, ServerMode, TEXT_SIZES},
     library,
     progress::Job,
     server::{self, Server},
@@ -50,6 +58,16 @@ enum Connection {
     Failed(SharedString),
 }
 
+/// Many books being fetched one by one.
+struct Batch {
+    job: Job,
+    /// Taken by the window as they come: the book, its file name and whether it is saved.
+    finished: Arc<Mutex<Vec<(u32, String, bool)>>>,
+    /// Numbers of books mean something only in the table they came from.
+    table: Entity<TableState<Books>>,
+    ids: Vec<u32>,
+}
+
 pub struct App {
     config: Config,
     screen: Screen,
@@ -60,6 +78,7 @@ pub struct App {
     /// Opening the library, or refreshing its catalogue.
     job: Job,
     refreshing: bool,
+    batch: Option<Batch>,
     /// Dropping a task abandons its result, so replacing one is enough to supersede it.
     open_task: Option<Task<()>>,
     connect_task: Option<Task<()>>,
@@ -81,6 +100,7 @@ impl App {
             loop {
                 cx.background_executor().timer(Duration::from_millis(120)).await;
                 let alive = this.update(cx, |this, cx| {
+                    this.show_finished(cx);
                     if this.is_busy() {
                         cx.notify();
                     }
@@ -103,6 +123,7 @@ impl App {
             browser: None,
             job: Job::default(),
             refreshing: false,
+            batch: None,
             open_task: None,
             connect_task: None,
             update: None,
@@ -138,13 +159,28 @@ impl App {
 
     fn is_busy(&self) -> bool {
         self.refreshing
+            || self.batch.is_some()
             || matches!(self.screen, Screen::Loading)
             || matches!(self.connection, Connection::Connecting(_))
     }
 
     fn apply_theme(&self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = if self.config.dark { ThemeMode::Dark } else { ThemeMode::Light };
+        let size = self.config.text_size.clamp(TEXT_SIZES[0], TEXT_SIZES[TEXT_SIZES.len() - 1]);
+        Theme::global_mut(cx).font_size = px(DEFAULT_FONT_SIZE * size as f32 / 100.);
         Theme::change(mode, Some(window), cx);
+    }
+
+    fn resize_text(&mut self, larger: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(size) = self.config.next_text_size(larger) else { return };
+        self.config.text_size = size;
+        self.apply_theme(window, cx);
+        self.save_config(window, cx);
+        // The table remembers the widths of its columns.
+        if let Some((browser, _)) = &self.browser {
+            browser.read(cx).table.clone().update(cx, |table, cx| table.refresh(cx));
+        }
+        cx.notify();
     }
 
     fn save_config(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -189,6 +225,7 @@ impl App {
     }
 
     fn reconfigure(&mut self, config: Config, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_batch();
         let old = std::mem::replace(&mut self.config, config);
         self.save_config(window, cx);
         // The form names the download on the button that leads here.
@@ -246,6 +283,9 @@ impl App {
             BrowserEvent::Save(id) => this.get_book(*id, false, window, cx),
             BrowserEvent::Open(id) => this.get_book(*id, true, window, cx),
             BrowserEvent::Reveal(id) => this.reveal_book(*id, cx),
+            BrowserEvent::SaveAll { title, ids, similar } => {
+                this.ask_save_all(title.clone(), ids, *similar, window, cx)
+            }
         });
         self.browser = Some((browser, events));
         // The user may have opened the settings while a refresh was running.
@@ -366,6 +406,7 @@ impl App {
     }
 
     fn disconnect(&mut self) {
+        self.cancel_batch();
         self.connect_task = None;
         match std::mem::replace(&mut self.connection, Connection::Off) {
             Connection::Connecting(job) => job.cancel(),
@@ -375,12 +416,181 @@ impl App {
     }
 
     fn disconnect_in_background(&mut self, cx: &mut Context<Self>) {
+        self.cancel_batch();
         if let Connection::Ready(server) = &self.connection {
             let server = server.clone();
             self.connection = Connection::Off;
             cx.background_spawn(async move { server.stop() }).detach();
         } else {
             self.disconnect();
+        }
+    }
+
+    /// The server to fetch books with, or a message about why there is none.
+    fn server_for_books(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Arc<Server>> {
+        match &self.connection {
+            // The server may be there only for the catalogue.
+            Connection::Ready(server) if !self.config.magnet.is_empty() => return Some(server.clone()),
+            Connection::Connecting(_) => {
+                window.push_notification("TorrServe ещё запускается, попробуйте через несколько секунд", cx);
+            }
+            Connection::Off | Connection::Ready(_) => {
+                window.push_notification("Чтобы скачивать книги, укажите magnet-ссылку в настройках", cx);
+            }
+            Connection::NeedsDownload(_) => {
+                window.push_notification(
+                    "Чтобы скачивать книги, нужен TorrServe. Скачать его можно внизу окна",
+                    cx,
+                );
+            }
+            Connection::Failed(error) => {
+                window.push_notification(Notification::error(error.clone()), cx);
+            }
+        }
+        None
+    }
+
+    /// Names what is about to be fetched and starts when the user agrees.
+    fn ask_save_all(
+        &mut self,
+        title: String,
+        ids: &[u32],
+        similar: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.batch.is_some() {
+            window.push_notification("Книги уже скачиваются. Дождитесь конца или отмените внизу окна", cx);
+            return;
+        }
+        let Some((browser, _)) = &self.browser else { return };
+        if self.server_for_books(window, cx).is_none() {
+            return;
+        }
+        let browser = browser.read(cx);
+        let (catalog, table) = (browser.catalog().clone(), browser.table.clone());
+        let delegate = table.read(cx).delegate();
+        let mut bytes = 0;
+        let mut wanted = Vec::new();
+        for &id in ids {
+            let book = catalog.book(id);
+            let request = books::Request::new(&book);
+            if !delegate.saved.contains(&request.file_name) && !delegate.fetching.contains(&id) {
+                bytes += book.size();
+                wanted.push((id, request));
+            }
+        }
+        if wanted.is_empty() {
+            window.push_notification("Все эти книги уже скачаны", cx);
+            return;
+        }
+        let plan = save_all::Plan {
+            title: title.into(),
+            count: wanted.len(),
+            bytes,
+            skipped: ids.len() - wanted.len(),
+            similar,
+            folder: self.config.download_dir.display().to_string().into(),
+        };
+        let app = cx.weak_entity();
+        // The dialog can outlive one click, but the books are fetched once.
+        let wanted = std::cell::RefCell::new(wanted);
+        let accept = move |window: &mut Window, cx: &mut gpui_kit::App| {
+            let wanted = wanted.take();
+            app.update(cx, |this, cx| this.save_all(wanted, table.clone(), window, cx)).ok();
+        };
+        save_all::ask(plan, accept, window, cx);
+    }
+
+    fn save_all(
+        &mut self,
+        wanted: Vec<(u32, books::Request)>,
+        table: Entity<TableState<Books>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if wanted.is_empty() || self.batch.is_some() {
+            return;
+        }
+        let Some(server) = self.server_for_books(window, cx) else { return };
+        let (ids, requests): (Vec<u32>, Vec<_>) = wanted.into_iter().unzip();
+        table.update(cx, |table, cx| {
+            table.delegate_mut().fetching.extend(&ids);
+            cx.notify();
+        });
+        let job = Job::default();
+        job.stage("Скачивание книг");
+        let finished = Arc::new(Mutex::new(Vec::new()));
+        self.batch = Some(Batch { job: job.clone(), finished: finished.clone(), table, ids: ids.clone() });
+        cx.notify();
+
+        let config = self.config.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let (worker, cancel) = (server.clone(), job.clone());
+            let (result, alive) = cx
+                .background_spawn(async move {
+                    let result = books::download_all(&config, &worker, &requests, &job, |i, saved| {
+                        finished.lock().unwrap().push((ids[i], requests[i].file_name.clone(), saved));
+                    });
+                    let failed = !matches!(&result, Ok(outcome) if !outcome.stopped);
+                    (result, !failed || job.is_cancelled() || worker.is_alive())
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.show_finished(cx);
+                if let Some(batch) = this.batch.take() {
+                    batch.table.update(cx, |table, cx| {
+                        let fetching = &mut table.delegate_mut().fetching;
+                        batch.ids.iter().for_each(|id| {
+                            fetching.remove(id);
+                        });
+                        cx.notify();
+                    });
+                }
+                let current = matches!(&this.connection, Connection::Ready(s) if Arc::ptr_eq(s, &server));
+                if !alive && current {
+                    this.connection = Connection::Failed("TorrServe перестал отвечать".into());
+                }
+                cx.notify();
+                if let Some(message) = save_all::report(&result, cancel.is_cancelled()) {
+                    window.push_notification(message, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Marks the books that were fetched since the last time.
+    fn show_finished(&mut self, cx: &mut Context<Self>) {
+        let Some(batch) = &self.batch else { return };
+        let finished = std::mem::take(&mut *batch.finished.lock().unwrap());
+        if finished.is_empty() {
+            return;
+        }
+        // The catalogue may have been updated meanwhile, and the new table shows the same files.
+        let current = self.browser.as_ref().map(|(browser, _)| browser.read(cx).table.clone());
+        batch.table.update(cx, |table, cx| {
+            finished.iter().for_each(|(id, ..)| {
+                table.delegate_mut().fetching.remove(id);
+            });
+            cx.notify();
+        });
+        for table in current.into_iter().chain([batch.table.clone()]) {
+            table.update(cx, |table, cx| {
+                let saved = finished.iter().filter(|(.., saved)| *saved).map(|(_, name, _)| name.clone());
+                table.delegate_mut().saved.extend(saved);
+                cx.notify();
+            });
+        }
+    }
+
+    /// The batch itself ends once the book being fetched is dropped.
+    fn cancel_batch(&self) {
+        if let Some(batch) = &self.batch {
+            batch.job.cancel();
+            // A request to a slow torrent is not interrupted, which can take a minute or two.
+            batch.job.stage("Останавливается");
         }
     }
 
@@ -397,29 +607,7 @@ impl App {
             }
             return;
         }
-        let server = match &self.connection {
-            // The server may be there only for the catalogue.
-            Connection::Ready(server) if !self.config.magnet.is_empty() => server.clone(),
-            Connection::Connecting(_) => {
-                window.push_notification("TorrServe ещё запускается, попробуйте через несколько секунд", cx);
-                return;
-            }
-            Connection::Off | Connection::Ready(_) => {
-                window.push_notification("Чтобы скачивать книги, укажите magnet-ссылку в настройках", cx);
-                return;
-            }
-            Connection::NeedsDownload(_) => {
-                window.push_notification(
-                    "Чтобы скачивать книги, нужен TorrServe. Скачать его можно внизу окна",
-                    cx,
-                );
-                return;
-            }
-            Connection::Failed(error) => {
-                window.push_notification(Notification::error(error.clone()), cx);
-                return;
-            }
-        };
+        let Some(server) = self.server_for_books(window, cx) else { return };
         let table = browser.read(cx).table.clone();
         let started = table.update(cx, |table, cx| {
             cx.notify();
@@ -524,6 +712,9 @@ impl App {
         if !version.is_empty() {
             left = format!("{left}  ·  каталог {version}");
         }
+        if let Some(batch) = &self.batch {
+            left = progress_text(&batch.job.snapshot());
+        }
         if self.refreshing {
             left = progress_text(&self.job.snapshot());
         }
@@ -532,7 +723,22 @@ impl App {
 
         let status = StatusBar::new()
             .left(div().truncate().child(left))
-            .right(div().max_w(px(560.)).truncate().text_color(color).child(text))
+            .when_some(self.batch.as_ref(), |bar, batch| {
+                bar.left(
+                    Button::new("cancel-batch")
+                        .ghost()
+                        .xsmall()
+                        .label("Остановить")
+                        .disabled(batch.job.is_cancelled())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_batch();
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(self.batch.is_none() || failed, |bar| {
+                bar.right(div().max_w(px(560.)).truncate().text_color(color).child(text))
+            })
             .when(failed, |bar| {
                 bar.right(
                     Button::new("reconnect")
@@ -582,6 +788,26 @@ impl App {
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_refresh(cx))),
                 )
             })
+            .right(
+                Button::new("smaller-text")
+                    .ghost()
+                    .xsmall()
+                    .label("А−")
+                    .tooltip("Уменьшить текст")
+                    .accessibility_label("Уменьшить текст")
+                    .disabled(self.config.next_text_size(false).is_none())
+                    .on_click(cx.listener(|this, _, window, cx| this.resize_text(false, window, cx))),
+            )
+            .right(
+                Button::new("larger-text")
+                    .ghost()
+                    .xsmall()
+                    .label("А+")
+                    .tooltip("Увеличить текст")
+                    .accessibility_label("Увеличить текст")
+                    .disabled(self.config.next_text_size(true).is_none())
+                    .on_click(cx.listener(|this, _, window, cx| this.resize_text(true, window, cx))),
+            )
             .right(
                 Button::new("theme")
                     .ghost()

@@ -182,6 +182,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn books_of_an_author_are_found_by_the_whole_name() {
+        let rows: String = ["Иванов,Иван,", "Иванова,Ивана,", "Петров,Пётр,:Иванов,Иван,", "Иванов,,"]
+            .map(|author| line(&[author, "", "Книга", "", "", "1", "5", "1", "0", "fb2", "", "ru"]))
+            .concat();
+        let catalog = read(archive(&[("a.inp", rows.as_bytes())]), &Job::default()).unwrap();
+        let author = catalog.book(0).authors();
+        assert_eq!(catalog.books_by(author), [0, 2], "{author}");
+        assert!(catalog.books_by("").is_empty());
+    }
+
+    #[test]
     fn reads_rows_in_both_encodings() {
         let row = line(&[
             "Гайдар,Аркадий,Петрович:Иванов,,:",

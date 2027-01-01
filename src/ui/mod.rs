@@ -4,10 +4,11 @@ mod about;
 mod app;
 mod browser;
 mod refresh;
+mod save_all;
 mod setup;
 mod table;
 
-use gpui_kit::*;
+use gpui_kit::{component::ActiveTheme as _, *};
 
 pub fn run() {
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
@@ -35,6 +36,14 @@ pub fn run() {
             .detach_and_log_err(cx);
     });
 }
+
+/// Pixels that grow with the text, for the places that do not take `rems`.
+fn scaled(pixels: f32, cx: &App) -> Pixels {
+    px(pixels) * (cx.theme().font_size / px(DEFAULT_FONT_SIZE))
+}
+
+/// Size of the text at 100%.
+const DEFAULT_FONT_SIZE: f32 = 16.;
 
 /// `684652` to `684 652`.
 fn grouped(number: usize) -> String {

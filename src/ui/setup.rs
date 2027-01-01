@@ -457,7 +457,7 @@ impl Render for Setup {
         div().id("setup").size_full().overflow_y_scrollbar().child(
             v_flex()
                 .w_full()
-                .max_w(px(640.))
+                .max_w(rems(40.))
                 .mx_auto()
                 .p_6()
                 .gap_5()

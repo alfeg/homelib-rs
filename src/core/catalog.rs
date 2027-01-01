@@ -101,6 +101,13 @@ impl Catalog {
         found
     }
 
+    /// Every book `author` wrote, alone or with others. The name is exactly as shown.
+    pub fn books_by(&self, author: &str) -> Vec<u32> {
+        let wrote: Vec<bool> =
+            self.authors.values.iter().map(|names| names.split(", ").any(|name| name == author)).collect();
+        (0..self.len() as u32).filter(|id| wrote[self.records[*id as usize].authors as usize]).collect()
+    }
+
     fn text(&self, span: Span) -> &str {
         &self.text[span.start as usize..(span.start + span.len) as usize]
     }

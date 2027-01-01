@@ -4,7 +4,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use gpui_kit::{
     component::{
-        ActiveTheme as _, IndexPath, Sizable as _,
+        ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, Size,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 
 use super::{
-    grouped,
+    grouped, scaled,
     table::{self, Books},
 };
 use crate::core::{
@@ -36,6 +36,12 @@ pub enum BrowserEvent {
     /// Open the book, fetching it first if needed.
     Open(u32),
     Reveal(u32),
+    /// Fetch all of them. `similar` of them match only by similar words.
+    SaveAll {
+        title: String,
+        ids: Vec<u32>,
+        similar: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -158,6 +164,26 @@ impl Browser {
                 }
             }
         }
+    }
+
+    /// Without a filter it would be the whole library, hundreds of gigabytes.
+    fn is_filtered(&self) -> bool {
+        self.results.books.len() < self.catalog.len()
+    }
+
+    fn save_found(&mut self, cx: &mut Context<Self>) {
+        cx.emit(BrowserEvent::SaveAll {
+            title: "Скачать всё найденное".into(),
+            ids: self.results.books.clone(),
+            similar: self.results.similar,
+        });
+    }
+
+    pub fn save_author(&mut self, author: &str, cx: &mut Context<Self>) {
+        let ids = self.catalog.books_by(author);
+        cx.emit(BrowserEvent::SaveAll {
+            title: format!("Скачать все книги: {author}"), ids, similar: 0
+        });
     }
 
     pub fn sort_by(&mut self, key: SortKey, descending: bool, cx: &mut Context<Self>) {
@@ -371,7 +397,9 @@ impl Render for Browser {
         };
 
         let sidebar = v_flex()
-            .w(px(280.))
+            .w(rems(17.5))
+            // Large text in a small window must leave room for the table.
+            .max_w(relative(0.35))
             .flex_shrink_0()
             .h_full()
             .p_3()
@@ -414,16 +442,35 @@ impl Render for Browser {
                 .min_w_0()
                 .h_full()
                 .child(
-                    div()
+                    h_flex()
                         .p_3()
-                        .child(Input::new(&self.text).cleanable(true).aria_label("Поиск по библиотеке")),
+                        .gap_2()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.text).cleanable(true).aria_label("Поиск по библиотеке"),
+                            ),
+                        )
+                        .child(
+                            Button::new("save-found")
+                                .outline()
+                                .label("Скачать найденное")
+                                .tooltip(if self.is_filtered() {
+                                    "Скачать все книги из таблицы"
+                                } else {
+                                    "Сначала отберите книги поиском или фильтрами"
+                                })
+                                .disabled(!self.is_filtered() || self.results.books.is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| this.save_found(cx))),
+                        ),
                 )
                 .child(
-                    div().flex_1().min_h_0().child(
+                    // A table with a height of its own takes the text size from here.
+                    div().flex_1().min_h_0().text_sm().child(
                         DataTable::new(&self.table)
+                            .with_size(Size::Size(scaled(table::ROW_HEIGHT, cx)))
                             .bordered(false)
                             .stripe(true)
-                            .header_row_height(px(table::HEADER_HEIGHT))
+                            .header_row_height(scaled(table::HEADER_HEIGHT, cx))
                             .accessibility_label("Книги"),
                     ),
                 ),

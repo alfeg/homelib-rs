@@ -15,6 +15,7 @@ use gpui_kit::{
     *,
 };
 
+use super::scaled;
 use crate::core::config::parse_info_hash;
 
 /// Calls `accept` with the link to use, which is `current` when no other one is given. `separate` tells that
@@ -55,7 +56,7 @@ pub fn ask(
         let (confirm, click) = (submit.clone(), submit.clone());
         dialog
             .title("Обновить каталог")
-            .w(px(560.))
+            .w(scaled(560., cx))
             .child(
                 v_flex()
                     .gap_4()
