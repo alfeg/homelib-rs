@@ -3,12 +3,17 @@
 mod about;
 mod app;
 mod browser;
+mod journal;
+mod libraries;
 mod refresh;
 mod save_all;
 mod setup;
 mod table;
 
-use gpui_kit::{component::ActiveTheme as _, *};
+use gpui_kit::{
+    component::{ActiveTheme as _, input::InputState},
+    *,
+};
 
 pub fn run() {
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
@@ -69,4 +74,24 @@ fn progress_text(progress: &crate::core::progress::Progress) -> String {
             format!("{}: {} из {}", progress.stage, grouped(progress.done as usize), grouped(total as usize))
         }
     }
+}
+
+/// Lets the user choose a file or a folder and puts its path into `input`.
+fn pick_path(input: Entity<InputState>, folder: bool, window: &mut Window, cx: &mut gpui_kit::App) {
+    let picked = cx.prompt_for_paths(PathPromptOptions {
+        files: !folder,
+        directories: folder,
+        multiple: false,
+        prompt: None,
+    });
+    window
+        .spawn(cx, async move |cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(path) = paths.first()
+            {
+                let path = path.display().to_string();
+                input.update_in(cx, |input, window, cx| input.set_value(path, window, cx)).ok();
+            }
+        })
+        .detach();
 }

@@ -1,7 +1,11 @@
 //! The whole collection in memory. A collection has ~700k books, so text lives in one string,
 //! repeated values are stored once, and a book is a small fixed-size record.
 
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+    sync::Arc,
+};
 
 use super::{
     inpx::Row,
@@ -24,6 +28,7 @@ struct Record {
     date: u32,
     size: u64,
     archive: u16,
+    source: u8,
     lang: u16,
     ext: u16,
     deleted: bool,
@@ -53,8 +58,19 @@ impl Names {
     }
 }
 
-pub struct Catalog {
+/// A library some of the books are from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Source {
+    pub title: String,
+    /// Empty when the books cannot be fetched.
+    pub magnet: Arc<str>,
+    /// As in [`super::config::Library`].
+    pub restore: bool,
     pub version: String,
+}
+
+pub struct Catalog {
+    pub sources: Vec<Source>,
     pub(crate) genres: Names,
     pub(crate) langs: Names,
     text: String,
@@ -63,7 +79,7 @@ pub struct Catalog {
     authors: Names,
     series: Names,
     archives: Names,
-    exts: Names,
+    pub(crate) exts: Names,
     pub(crate) index: Index,
 }
 
@@ -187,7 +203,27 @@ impl<'a> Book<'a> {
         self.record.deleted
     }
 
-    /// The ZIP inside the torrent that holds the book.
+    /// The number of its library in [`Catalog::sources`].
+    pub fn source_id(&self) -> usize {
+        self.record.source as usize
+    }
+
+    /// What the user calls its library.
+    pub fn library(&self) -> &'a str {
+        &self.catalog.sources[self.source_id()].title
+    }
+
+    /// Whether the book may have to be put together.
+    pub fn restore(&self) -> bool {
+        self.catalog.sources[self.source_id()].restore
+    }
+
+    /// The torrent with the book.
+    pub fn magnet(&self) -> &'a Arc<str> {
+        &self.catalog.sources[self.source_id()].magnet
+    }
+
+    /// The archive inside the torrent that holds the book.
     pub fn archive(&self) -> &'a str {
         self.catalog.archives.get(self.record.archive as usize)
     }
@@ -198,6 +234,10 @@ impl<'a> Book<'a> {
 
     pub fn ext(&self) -> &'a str {
         self.catalog.exts.get(self.record.ext as usize)
+    }
+
+    pub(crate) fn ext_id(&self) -> u16 {
+        self.record.ext
     }
 
     /// `FB2`, `PDF`.
@@ -248,6 +288,9 @@ pub struct Builder {
     archives: Interner,
     exts: Interner,
     archive: u16,
+    sources: Vec<Source>,
+    /// Books of the previous libraries.
+    known: HashSet<u64>,
     index: IndexBuilder,
 }
 
@@ -264,6 +307,8 @@ impl Builder {
             archives: Interner::default(),
             exts: Interner::default(),
             archive: 0,
+            sources: Vec::new(),
+            known: HashSet::new(),
             index: IndexBuilder::default(),
         }
     }
@@ -276,6 +321,21 @@ impl Builder {
         self.records.is_empty()
     }
 
+    /// Starts the next library. It adds only the books that the previous ones do not have.
+    pub fn source(&mut self, source: Source) {
+        if !self.records.is_empty() {
+            let from = self.sources.len().saturating_sub(1) as u8;
+            let last = self.records.iter().rev().take_while(|record| record.source == from);
+            let text = |span: Span| &self.text[span.start as usize..(span.start + span.len) as usize];
+            self.known.extend(last.map(|record| {
+                let ext = &self.exts.values[record.ext as usize];
+                identity(record.authors, text(record.title), text(record.file), ext)
+            }));
+        }
+        assert!(self.sources.len() < 256, "a library is a byte in a record");
+        self.sources.push(source);
+    }
+
     /// Sets the archive the following rows belong to.
     pub fn archive(&mut self, name: &str) {
         self.archive = self.archives.small(name);
@@ -284,6 +344,12 @@ impl Builder {
     pub fn push(&mut self, row: &Row) {
         let display = display_authors(row.authors);
         let (authors, new_authors) = self.authors.intern(&display);
+        let known = !self.known.is_empty()
+            && !new_authors
+            && self.known.contains(&identity(authors, row.title, row.file, row.ext));
+        if known {
+            return;
+        }
         let (series, new_series) = self.series.intern(row.series);
         let lang = row.lang.to_lowercase();
 
@@ -319,6 +385,7 @@ impl Builder {
             date: row.date,
             size: row.size,
             archive: self.archive,
+            source: self.sources.len().saturating_sub(1) as u8,
             lang: self.langs.small(&lang),
             ext: self.exts.small(row.ext),
             deleted: row.deleted,
@@ -332,9 +399,9 @@ impl Builder {
         Span { start, len: value.len() as u32 }
     }
 
-    pub fn finish(self, version: String) -> Catalog {
+    pub fn finish(self) -> Catalog {
         Catalog {
-            version,
+            sources: self.sources,
             text: self.text,
             records: self.records,
             genre_ids: self.genre_ids,
@@ -347,6 +414,13 @@ impl Builder {
             index: self.index.finish(),
         }
     }
+}
+
+/// Equal for books that are saved under the same name, which makes them the same book for the user.
+fn identity(authors: u32, title: &str, file: &str, ext: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (authors, title, file, ext.to_lowercase()).hash(&mut hasher);
+    hasher.finish()
 }
 
 /// `Surname,First,Middle:Another,...` to `First Middle Surname, ...`.

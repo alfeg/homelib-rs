@@ -23,28 +23,25 @@ pub enum ServerMode {
 pub struct Config {
     pub server_mode: ServerMode,
     pub server_url: String,
-    pub magnet: String,
-    /// Optional INPX used instead of the one in the torrent: a file, or the magnet link of another torrent
-    /// when the one with the books has none.
-    pub inpx_path: String,
+    /// Never empty. Of a book that several of them have, the first one's is shown.
+    pub libraries: Vec<Library>,
     pub download_dir: PathBuf,
     pub dark: bool,
     /// Percent, one of [`TEXT_SIZES`].
     pub text_size: u32,
 }
 
-pub const TEXT_SIZES: [u32; 5] = [100, 115, 130, 150, 175];
+pub const TEXT_SIZES: [u32; 8] = [70, 80, 90, 100, 115, 130, 150, 175];
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             server_mode: ServerMode::Managed,
             server_url: DEFAULT_SERVER_URL.into(),
-            magnet: DEFAULT_MAGNET.into(),
-            inpx_path: String::new(),
+            libraries: vec![Library { magnet: DEFAULT_MAGNET.into(), ..Default::default() }],
             download_dir: dirs::download_dir().unwrap_or_else(|| PathBuf::from(".")).join("HomeLib"),
             dark: true,
-            text_size: TEXT_SIZES[0],
+            text_size: 100,
         }
     }
 }
@@ -69,9 +66,7 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("Не удалось прочитать {}", path.display())),
         };
-        serde_json::from_str(&text)
-            .map(Some)
-            .with_context(|| format!("Повреждён файл настроек {}", path.display()))
+        Self::parse(&text).map(Some).with_context(|| format!("Повреждён файл настроек {}", path.display()))
     }
 
     pub fn save(&self) -> Result<()> {
@@ -92,6 +87,73 @@ impl Config {
         }
     }
 
+    /// The libraries whose books are shown.
+    pub fn shown(&self) -> impl Iterator<Item = &Library> {
+        self.libraries.iter().filter(|library| library.enabled)
+    }
+
+    /// Whether anything has to come from a torrent.
+    pub fn needs_server(&self) -> bool {
+        self.shown().any(Library::needs_server)
+    }
+
+    fn parse(text: &str) -> serde_json::Result<Self> {
+        let value: serde_json::Value = serde_json::from_str(text)?;
+        // Before 0.1.11 there was one library, and its links were among the settings.
+        let old = value.get("libraries").is_none().then(|| serde_json::from_value::<Library>(value.clone()));
+        let mut config: Self = serde_json::from_value(value)?;
+        if let Some(library) = old.transpose()?
+            && !(library.magnet.is_empty() && library.inpx_path.is_empty())
+        {
+            config.libraries = vec![library];
+        }
+        if config.libraries.is_empty() {
+            config.libraries = Self::default().libraries;
+        }
+        Ok(config)
+    }
+}
+
+/// Where books come from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Library {
+    /// Given by the user. Empty when the link names the library well enough.
+    pub name: String,
+    /// The torrent with the books. Without it there is only a catalogue to look through.
+    pub magnet: String,
+    /// Optional INPX used instead of the one in the torrent: a file, or the magnet link of another torrent
+    /// when the one with the books has none.
+    pub inpx_path: String,
+    pub enabled: bool,
+    /// Whether to put together books from torrents repacked for FLibrary. Nothing changes for the others.
+    pub restore: bool,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            magnet: String::new(),
+            inpx_path: String::new(),
+            enabled: true,
+            restore: true,
+        }
+    }
+}
+
+impl Library {
+    /// What to call the library: its name, the one in the link, or the name of the catalogue file.
+    pub fn title(&self) -> String {
+        let file = || Path::new(self.inpx_path.trim()).file_stem()?.to_str().map(str::to_owned);
+        Some(self.name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .or_else(|| magnet_name(&self.magnet))
+            .or_else(|| if self.has_separate_catalog() { magnet_name(&self.inpx_path) } else { file() })
+            .or_else(|| Some(format!("Раздача {}", &parse_info_hash(self.catalog_magnet()?).ok()?[..8])))
+            .unwrap_or_else(|| "Без названия".into())
+    }
+
     fn inpx_magnet(&self) -> Option<&str> {
         let inpx = self.inpx_path.trim();
         inpx.get(..7).is_some_and(|start| start.eq_ignore_ascii_case("magnet:")).then_some(inpx)
@@ -110,19 +172,43 @@ impl Config {
 
     /// The same library with a newer catalogue.
     pub fn with_catalog_magnet(&self, magnet: String) -> Self {
-        let mut config = self.clone();
-        *if self.has_separate_catalog() { &mut config.inpx_path } else { &mut config.magnet } = magnet;
-        config
+        let mut library = self.clone();
+        *if self.has_separate_catalog() { &mut library.inpx_path } else { &mut library.magnet } = magnet;
+        library
     }
 
-    /// Whether anything has to come from a torrent.
     pub fn needs_server(&self) -> bool {
         !self.magnet.is_empty() || self.has_separate_catalog()
     }
 
-    pub fn info_hash(&self) -> Result<String> {
-        parse_info_hash(&self.magnet)
+    /// What is wrong with the links.
+    pub fn problem(&self) -> Option<String> {
+        // A catalogue alone can be browsed without a magnet; a wrong magnet is always an error.
+        if self.magnet.is_empty() && self.inpx_path.is_empty() {
+            return Some("Вставьте magnet-ссылку библиотеки".to_owned());
+        }
+        [Some(self.magnet.as_str()).filter(|magnet| !magnet.is_empty()), self.catalog_magnet()]
+            .into_iter()
+            .flatten()
+            .find_map(|magnet| parse_info_hash(magnet).err())
+            .map(|e| e.to_string())
     }
+}
+
+/// The name of the torrent, which most links carry.
+fn magnet_name(magnet: &str) -> Option<String> {
+    let value = magnet.trim().split(['?', '&']).find_map(|part| part.strip_prefix("dn="))?;
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut rest = value.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let escaped = (*first == b'%')
+            .then(|| u8::from_str_radix(std::str::from_utf8(tail.get(..2)?).ok()?, 16).ok())
+            .flatten();
+        bytes.push(escaped.unwrap_or(if *first == b'+' { b' ' } else { *first }));
+        rest = if escaped.is_some() { &tail[2..] } else { tail };
+    }
+    let name = String::from_utf8_lossy(&bytes).trim().to_owned();
+    (!name.is_empty()).then_some(name)
 }
 
 pub fn parse_info_hash(magnet: &str) -> Result<String> {
@@ -169,7 +255,7 @@ mod tests {
 
     #[test]
     fn the_catalogue_is_in_the_torrent_a_file_or_another_torrent() {
-        let config = |magnet: &str, inpx: &str| Config {
+        let config = |magnet: &str, inpx: &str| Library {
             magnet: magnet.into(),
             inpx_path: inpx.into(),
             ..Default::default()
@@ -192,10 +278,40 @@ mod tests {
     #[test]
     fn text_grows_and_shrinks_within_the_list() {
         let next = |text_size, larger| Config { text_size, ..Default::default() }.next_text_size(larger);
-        assert_eq!((next(100, false), next(100, true)), (None, Some(115)));
+        assert_eq!((next(100, false), next(100, true)), (Some(90), Some(115)));
+        assert_eq!((next(70, false), next(70, true)), (None, Some(80)));
         assert_eq!((next(175, false), next(175, true)), (Some(150), None));
         // Settings of an older version have no size.
-        assert_eq!(serde_json::from_str::<Config>("{}").unwrap().text_size, 100);
+        assert_eq!(Config::parse("{}").unwrap().text_size, 100);
+    }
+
+    #[test]
+    fn the_only_library_of_older_settings_is_kept() {
+        let old = Config::parse(r#"{"magnet": "magnet:?a", "inpx_path": "b.inpx", "dark": false}"#).unwrap();
+        let library =
+            Library { magnet: "magnet:?a".into(), inpx_path: "b.inpx".into(), ..Default::default() };
+        assert_eq!((&old.libraries, old.dark), (&vec![library], false));
+        assert_eq!(Config::parse(&serde_json::to_string(&old).unwrap()).unwrap(), old);
+        for text in ["{}", r#"{"libraries": []}"#] {
+            assert_eq!(Config::parse(text).unwrap(), Config::default());
+        }
+        assert!(Config::parse("{").is_err());
+    }
+
+    #[test]
+    fn a_library_is_named_by_the_user_or_its_link() {
+        let title = |name: &str, magnet: &str, inpx: &str| {
+            Library { name: name.into(), magnet: magnet.into(), inpx_path: inpx.into(), ..Default::default() }
+                .title()
+        };
+        assert_eq!(title(" Моя ", "magnet:?dn=x", ""), "Моя");
+        assert_eq!(title("", "magnet:?xt=1&dn=%D0%9C%D0%B8%D1%80+%26%20war%2", ""), "Мир & war%2");
+        assert_eq!(title("", "magnet:?xt=1", "magnet:?dn=list"), "list");
+        assert_eq!(title("", "", "книги.inpx"), "книги");
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(title("", &format!("magnet:?xt=urn:btih:{hash}"), ""), "Раздача 01234567");
+        assert_eq!(title("", "", ""), "Без названия");
+        assert_eq!(Config::default().libraries[0].title(), "fb2.Flibusta.Net");
     }
 
     #[test]
@@ -213,7 +329,7 @@ mod tests {
         ] {
             assert_eq!(parse_info_hash(&magnet).unwrap(), hash);
         }
-        assert_eq!(Config::default().info_hash().unwrap(), "3e97813a45bf53c8dbd174e51937de5a62569797");
+        assert_eq!(parse_info_hash(DEFAULT_MAGNET).unwrap(), "3e97813a45bf53c8dbd174e51937de5a62569797");
         assert!(parse_info_hash("").is_err());
         assert!(parse_info_hash("magnet:?xt=urn:btih:1234").is_err());
         assert!(parse_info_hash(&format!("http://x/?xt=urn:btih:{hash}")).is_err());

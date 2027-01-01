@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use rayon::prelude::*;
 
 use super::{
-    catalog::{Builder, Catalog},
+    catalog::{Builder, Source},
     progress::Job,
 };
 
@@ -61,7 +61,15 @@ impl Layout {
     }
 }
 
-pub fn read(source: impl Read + Seek, job: &Job) -> Result<Catalog> {
+/// An INPX in memory. Everything in it is verified.
+pub struct Inpx {
+    version: String,
+    layout: Layout,
+    /// Archives and the rows about their books.
+    texts: Vec<(String, String)>,
+}
+
+pub fn load(source: impl Read + Seek, job: &Job) -> Result<Inpx> {
     let mut zip = zip::ZipArchive::new(source).context("INPX повреждён: это не ZIP-архив")?;
     let mut version = String::new();
     let mut layout = Layout::default();
@@ -86,18 +94,25 @@ pub fn read(source: impl Read + Seek, job: &Job) -> Result<Catalog> {
         }
     }
 
-    let texts: Vec<(String, Cow<str>)> =
-        entries.par_iter().map(|(archive, bytes)| (archive.clone(), decode(bytes))).collect();
+    let texts: Vec<(String, String)> =
+        entries.into_par_iter().map(|(archive, bytes)| (archive, decode(&bytes).into_owned())).collect();
+    if !texts.iter().any(|(_, text)| text.lines().any(|line| parse_row(line, &layout).is_some())) {
+        bail!("В INPX нет ни одной книги");
+    }
+    Ok(Inpx { version, layout, texts })
+}
+
+/// Adds the books of one library. Its version comes from the INPX.
+pub fn append(builder: &mut Builder, inpx: &Inpx, source: Source, job: &Job) -> Result<()> {
+    let Inpx { version, layout, texts } = inpx;
     let rows: Vec<Vec<Row>> = texts
         .par_iter()
-        .map(|(_, text)| text.lines().filter_map(|line| parse_row(line, &layout)).collect())
+        .map(|(_, text)| text.lines().filter_map(|line| parse_row(line, layout)).collect())
         .collect();
 
     let total: usize = rows.iter().map(Vec::len).sum();
-    if total == 0 {
-        bail!("В INPX нет ни одной книги");
-    }
-    let mut builder = Builder::new(total);
+    builder.source(Source { version: version.clone(), ..source });
+    let mut done = 0;
     for ((archive, _), rows) in texts.iter().zip(&rows) {
         job.check()?;
         for row in rows {
@@ -106,9 +121,10 @@ pub fn read(source: impl Read + Seek, job: &Job) -> Result<Catalog> {
             builder.archive(if folder.is_empty() { archive } else { folder });
             builder.push(row);
         }
-        job.advance(builder.len() as u64, total as u64, false);
+        done += rows.len();
+        job.advance(done as u64, total as u64, false);
     }
-    Ok(builder.finish(version))
+    Ok(())
 }
 
 pub fn parse_row<'a>(line: &'a str, layout: &Layout) -> Option<Row<'a>> {
@@ -165,6 +181,55 @@ pub(crate) mod tests {
     use std::io::{Cursor, Write};
 
     use super::*;
+    use crate::core::{
+        catalog::Catalog,
+        search::{Query, search},
+    };
+
+    /// A catalogue of one library.
+    pub fn read(source: impl Read + Seek, job: &Job) -> Result<Catalog> {
+        let mut builder = Builder::new(0);
+        let library = Source { magnet: "magnet:?x".into(), ..Default::default() };
+        append(&mut builder, &load(source, job)?, library, job)?;
+        Ok(builder.finish())
+    }
+
+    #[test]
+    fn libraries_make_one_catalogue_without_repeated_books() {
+        let book = |author: &str, title: &str, file: &str, ext: &str| {
+            line(&[author, "", title, "", "", file, "5", file, "0", ext, "", "ru"])
+        };
+        // Within one library nothing is dropped.
+        let first =
+            book("Иванов,Иван,", "Сад", "1", "fb2").repeat(2) + &book("Петров,Пётр,", "Лес", "2", "fb2");
+        let second = [
+            book("Иванов,Иван,", "Сад", "1", "FB2"),
+            book("Иванов,Иван,", "Сад", "1", "pdf"),
+            book("Иванов,Иван,", "Сад", "3", "fb2"),
+            book("Сидоров,,", "Дом", "4", "fb2"),
+        ];
+        let third = [book("Сидоров,,", "Дом", "4", "fb2"), book("Петров,Пётр,", "Лес", "2", "fb2")];
+        let mut builder = Builder::new(0);
+        for (title, rows) in [("a", first), ("b", second.concat()), ("c", third.concat())] {
+            let inpx = load(archive(&[("x.inp", rows.as_bytes())]), &Job::default()).unwrap();
+            let source = Source {
+                title: title.into(),
+                magnet: format!("magnet:?{title}").into(),
+                ..Default::default()
+            };
+            append(&mut builder, &inpx, source, &Job::default()).unwrap();
+        }
+        let catalog = builder.finish();
+        let books: Vec<_> = (0..catalog.len() as u32).map(|id| catalog.book(id)).collect();
+        assert_eq!(books.iter().map(|book| book.source_id()).collect::<Vec<_>>(), [0, 0, 0, 1, 1, 1]);
+        assert_eq!((books[5].title(), &**books[5].magnet()), ("Дом", "magnet:?b"));
+        assert_eq!((catalog.sources.len(), catalog.books_by("Иван Иванов").len()), (3, 4));
+
+        let all = search(&catalog, &Query::default());
+        assert_eq!(all.sources, [3, 3, 0]);
+        let r = search(&catalog, &Query { source: Some(1), ..Default::default() });
+        assert_eq!((r.books.len(), r.sources, r.langs), (3, vec![3, 3, 0], vec![("ru".to_owned(), 3)]));
+    }
 
     pub fn line(fields: &[&str]) -> String {
         fields.join("\x04") + "\x04\r\n"
@@ -223,7 +288,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        assert_eq!((catalog.len(), catalog.version.as_str()), (2, "20260201"));
+        assert_eq!((catalog.len(), catalog.sources[0].version.as_str()), (2, "20260201"));
         let book = catalog.book(0);
         assert_eq!(book.title(), "Чук и Гек");
         assert_eq!(book.authors(), "Аркадий Петрович Гайдар, Иванов");

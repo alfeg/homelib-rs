@@ -36,6 +36,8 @@ pub enum BrowserEvent {
     /// Open the book, fetching it first if needed.
     Open(u32),
     Reveal(u32),
+    /// Show the list of libraries.
+    Libraries,
     /// Fetch all of them. `similar` of them match only by similar words.
     SaveAll {
         title: String,
@@ -44,13 +46,14 @@ pub enum BrowserEvent {
     },
 }
 
+/// A line of a drop-down filter. Without a code it is no filter.
 #[derive(Clone)]
-struct Lang {
+struct Choice {
     code: Option<String>,
     title: SharedString,
 }
 
-impl SearchableListItem for Lang {
+impl SearchableListItem for Choice {
     type Value = Option<String>;
 
     fn title(&self) -> SharedString {
@@ -62,6 +65,8 @@ impl SearchableListItem for Lang {
     }
 }
 
+const ANY_FORMAT: &str = "Все форматы";
+
 pub struct Browser {
     catalog: Arc<Catalog>,
     query: Query,
@@ -71,7 +76,12 @@ pub struct Browser {
     text: Entity<InputState>,
     year_from: Entity<InputState>,
     year_to: Entity<InputState>,
-    lang: Entity<SelectState<Vec<Lang>>>,
+    lang: Entity<SelectState<Vec<Choice>>>,
+    format: Entity<SelectState<Vec<Choice>>>,
+    /// Whether there is anything to choose from.
+    has_formats: bool,
+    /// Empty when there is only one.
+    library: Entity<SelectState<Vec<Choice>>>,
     /// Inputs in the table header, one per column.
     filters: Vec<Entity<InputState>>,
     pub table: Entity<TableState<Books>>,
@@ -95,8 +105,18 @@ impl Browser {
         let text = input("Название, автор или серия");
         let year_from = input("с");
         let year_to = input("по");
-        let any = Lang { code: None, title: "Все языки".into() };
+        let any = Choice { code: None, title: "Все языки".into() };
         let lang = cx.new(|cx| SelectState::new(vec![any], Some(IndexPath::default()), window, cx));
+        let any = Choice { code: None, title: ANY_FORMAT.into() };
+        let format = cx.new(|cx| SelectState::new(vec![any], Some(IndexPath::default()), window, cx));
+        let mut libraries = vec![Choice { code: None, title: "Все библиотеки".into() }];
+        libraries.extend(
+            catalog.sources.iter().enumerate().map(|(id, source)| Choice {
+                code: Some(id.to_string()),
+                title: source.title.clone().into(),
+            }),
+        );
+        let library = cx.new(|cx| SelectState::new(libraries, Some(IndexPath::default()), window, cx));
         let filters = table::filter_inputs(window, cx);
         let books = Books::new(catalog.clone(), filters.clone(), saved, cx.weak_entity());
         let table = cx.new(|cx| TableState::new(books, window, cx).col_selectable(false).col_movable(false));
@@ -113,9 +133,19 @@ impl Browser {
                 })
             })
             .collect();
-        subscriptions.push(cx.subscribe(&lang, |this, _, event: &SelectEvent<Vec<Lang>>, cx| {
+        subscriptions.push(cx.subscribe(&lang, |this, _, event: &SelectEvent<Vec<Choice>>, cx| {
             let SelectEvent::Confirm(value) = event;
             this.query.lang = value.clone().flatten();
+            this.search(Duration::ZERO, None, cx);
+        }));
+        subscriptions.push(cx.subscribe(&format, |this, _, event: &SelectEvent<Vec<Choice>>, cx| {
+            let SelectEvent::Confirm(value) = event;
+            this.query.format = value.clone().flatten();
+            this.search(Duration::ZERO, None, cx);
+        }));
+        subscriptions.push(cx.subscribe(&library, |this, _, event: &SelectEvent<Vec<Choice>>, cx| {
+            let SelectEvent::Confirm(value) = event;
+            this.query.source = value.clone().flatten().and_then(|id| id.parse().ok());
             this.search(Duration::ZERO, None, cx);
         }));
         subscriptions.push(cx.subscribe(&table, |this, _, event, cx| {
@@ -136,6 +166,9 @@ impl Browser {
             year_from,
             year_to,
             lang,
+            format,
+            has_formats: false,
+            library,
             filters,
             table,
             genre_scroll: UniformListScrollHandle::new(),
@@ -198,6 +231,10 @@ impl Browser {
         self.query.genres.clear();
         self.reset_years(window, cx);
         self.reset_lang(window, cx);
+        self.reset_format(window, cx);
+        self.query.source = None;
+        self.library
+            .update(cx, |library, cx| library.set_selected_index(Some(IndexPath::default()), window, cx));
         self.reset_columns(window, cx);
         self.text.update(cx, |input, cx| input.set_value("", window, cx));
         self.filters[column].update(cx, |input, cx| input.set_value(text, window, cx));
@@ -247,6 +284,12 @@ impl Browser {
         self.lang.update(cx, |lang, cx| lang.set_selected_index(Some(IndexPath::default()), window, cx));
     }
 
+    fn reset_format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.query.format = None;
+        self.format
+            .update(cx, |format, cx| format.set_selected_index(Some(IndexPath::default()), window, cx));
+    }
+
     fn toggle_genre(&mut self, code: &str, cx: &mut Context<Self>) {
         match self.query.genres.iter().position(|g| g == code) {
             Some(at) => {
@@ -271,7 +314,9 @@ impl Browser {
             this.update(cx, |this, cx| this.show(results, cx)).ok();
             if let Some(window) = window {
                 window
-                    .update(cx, |_, window, cx| this.update(cx, |this, cx| this.fill_langs(window, cx)).ok())
+                    .update(cx, |_, window, cx| {
+                        this.update(cx, |this, cx| this.fill_choices(window, cx)).ok()
+                    })
                     .ok();
             }
         }));
@@ -302,20 +347,43 @@ impl Browser {
         cx.notify();
     }
 
-    /// The first search has no filters, so it lists every language of the collection.
-    fn fill_langs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The first search has no filters, so it lists every language and format of the collection.
+    fn fill_choices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.langs_ready, true) {
             return;
         }
-        let mut items = vec![Lang { code: None, title: "Все языки".into() }];
+        let mut items = vec![Choice { code: None, title: "Все языки".into() }];
         items.extend(self.results.langs.iter().map(|(code, count)| {
             let name = if code.is_empty() { "не указан" } else { code };
-            Lang { code: Some(code.clone()), title: format!("{name} ({})", grouped(*count)).into() }
+            Choice { code: Some(code.clone()), title: format!("{name} ({})", grouped(*count)).into() }
         }));
         self.lang.update(cx, |lang, cx| {
             lang.set_items(items, window, cx);
             lang.set_selected_index(Some(IndexPath::default()), window, cx);
         });
+
+        let mut items = vec![Choice { code: None, title: "Все библиотеки".into() }];
+        let sources = self.catalog.sources.iter().zip(&self.results.sources).enumerate();
+        items.extend(sources.map(|(id, (source, count))| Choice {
+            code: Some(id.to_string()),
+            title: format!("{} ({})", source.title, grouped(*count)).into(),
+        }));
+        self.library.update(cx, |library, cx| {
+            library.set_items(items, window, cx);
+            library.set_selected_index(Some(IndexPath::default()), window, cx);
+        });
+
+        self.has_formats = self.results.formats.len() > 1;
+        let mut items = vec![Choice { code: None, title: ANY_FORMAT.into() }];
+        items.extend(self.results.formats.iter().map(|(code, count)| {
+            let name = if code.is_empty() { "не указан" } else { code };
+            Choice { code: Some(code.clone()), title: format!("{name} ({})", grouped(*count)).into() }
+        }));
+        self.format.update(cx, |format, cx| {
+            format.set_items(items, window, cx);
+            format.set_selected_index(Some(IndexPath::default()), window, cx);
+        });
+        cx.notify();
     }
 
     fn section(&self, title: &'static str, reset: Option<Button>, cx: &App) -> Div {
@@ -409,9 +477,39 @@ impl Render for Browser {
             .child(
                 v_flex()
                     .gap_1()
+                    .child(
+                        self.section(
+                            "Библиотека",
+                            Some(
+                                Button::new("libraries")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Изменить")
+                                    .tooltip("Добавить библиотеку или выбрать, какие показывать")
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::Libraries))),
+                            ),
+                            cx,
+                        ),
+                    )
+                    .map(|el| match &self.catalog.sources[..] {
+                        [source] => el.child(div().truncate().child(source.title.clone())),
+                        _ => el.child(Select::new(&self.library).small().accessibility_label("Библиотека")),
+                    }),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
                     .child(self.section("Язык", None, cx))
                     .child(Select::new(&self.lang).small().accessibility_label("Язык")),
             )
+            .when(self.has_formats, |el| {
+                el.child(
+                    v_flex()
+                        .gap_1()
+                        .child(self.section("Формат", None, cx))
+                        .child(Select::new(&self.format).small().accessibility_label("Формат")),
+                )
+            })
             .child(
                 v_flex()
                     .gap_1()

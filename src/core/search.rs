@@ -231,6 +231,10 @@ pub struct Query {
     /// Any of these genre codes. Empty means no filter.
     pub genres: Vec<String>,
     pub lang: Option<String>,
+    /// As in [`Book::format`].
+    pub format: Option<String>,
+    /// As in [`Book::source_id`].
+    pub source: Option<usize>,
     pub year_from: Option<u32>,
     pub year_to: Option<u32>,
     pub sort: SortKey,
@@ -247,6 +251,10 @@ pub struct Results {
     pub genres: Vec<(String, usize)>,
     /// Same, ignoring the language filter.
     pub langs: Vec<(String, usize)>,
+    /// Same, ignoring the format filter.
+    pub formats: Vec<(String, usize)>,
+    /// How many books of each library, ignoring the library filter.
+    pub sources: Vec<usize>,
     /// First and last year among the text matches.
     pub years: Option<(u32, u32)>,
 }
@@ -270,6 +278,15 @@ pub fn search(catalog: &Catalog, query: &Query) -> Results {
         |book: &Book| query.genres.is_empty() || book.genre_ids().iter().any(|id| selected.contains(id));
     let lang_ok = |book: &Book| lang.is_none_or(|lang| lang == Some(book.lang_id()));
 
+    // Collections write the same extension in different cases.
+    let format_ok =
+        query.format.as_ref().map(|format| flags(&catalog.exts, |ext| ext.to_uppercase() == *format));
+    let format_ok = |book: &Book| format_ok.as_ref().is_none_or(|ok| ok[book.ext_id() as usize]);
+
+    let source_ok = |book: &Book| query.source.is_none_or(|source| source == book.source_id());
+
+    let mut source_counts = vec![0usize; catalog.sources.len()];
+    let mut ext_counts = vec![0usize; catalog.exts.len()];
     let mut genre_counts = vec![0usize; catalog.genres.len()];
     let mut lang_counts = vec![0usize; catalog.langs.len()];
     let mut books = Vec::new();
@@ -282,17 +299,24 @@ pub fn search(catalog: &Catalog, query: &Query) -> Results {
         {
             continue;
         }
-        let (genre_ok, lang_ok) = (genre_ok(&book), lang_ok(&book));
-        if lang_ok {
+        let (genre_ok, lang_ok, format_ok, source_ok) =
+            (genre_ok(&book), lang_ok(&book), format_ok(&book), source_ok(&book));
+        if lang_ok && format_ok && source_ok {
             for genre in book.genre_ids() {
                 genre_counts[*genre as usize] += 1;
             }
         }
-        if genre_ok {
+        if genre_ok && lang_ok && source_ok {
+            ext_counts[book.ext_id() as usize] += 1;
+        }
+        if genre_ok && format_ok && source_ok {
             lang_counts[book.lang_id() as usize] += 1;
         }
-        if genre_ok && lang_ok {
-            books.push(id);
+        if genre_ok && lang_ok && format_ok {
+            source_counts[book.source_id()] += 1;
+            if source_ok {
+                books.push(id);
+            }
         }
     }
 
@@ -306,8 +330,23 @@ pub fn search(catalog: &Catalog, query: &Query) -> Results {
         similar,
         genres: ranked(&catalog.genres, &genre_counts),
         langs: ranked(&catalog.langs, &lang_counts),
+        formats: formats(catalog, &ext_counts),
+        sources: source_counts,
         years,
     }
+}
+
+fn formats(catalog: &Catalog, ext_counts: &[usize]) -> Vec<(String, usize)> {
+    let mut formats: Vec<(String, usize)> = Vec::new();
+    for (ext, count) in ranked(&catalog.exts, ext_counts) {
+        let format = ext.to_uppercase();
+        match formats.iter_mut().find(|(known, _)| *known == format) {
+            Some((_, total)) => *total += count,
+            None => formats.push((format, count)),
+        }
+    }
+    formats.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    formats
 }
 
 fn merge(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> Option<(u32, u32)> {
@@ -486,13 +525,14 @@ mod tests {
 
     fn catalog(rows: &[Sample]) -> Catalog {
         let mut builder = super::super::catalog::Builder::new(rows.len());
+        builder.source(Default::default());
         builder.archive("a.zip");
         for (i, [authors, genres, title, series, no, date, lang]) in rows.iter().enumerate() {
             let file = i.to_string();
             let line = [*authors, genres, title, series, no, &file, "10", &file, "0", "fb2", date, lang];
             builder.push(&parse_row(&line.join("\x04"), &Layout::default()).unwrap());
         }
-        builder.finish(String::new())
+        builder.finish()
     }
 
     fn sample() -> Catalog {
@@ -540,6 +580,26 @@ mod tests {
         let q = Query { genres: vec!["unknown".into()], ..Default::default() };
         assert!(search(&c, &q).books.is_empty());
         let q = Query { genres: vec!["".into()], ..Default::default() };
+        assert_eq!(search(&c, &q).books, [3]);
+    }
+
+    #[test]
+    fn formats_are_counted_and_filtered_in_any_case() {
+        let mut builder = super::super::catalog::Builder::new(4);
+        builder.source(Default::default());
+        builder.archive("a.zip");
+        for (ext, lang) in [("epub", "ru"), ("fb2", "ru"), ("PDF", "ru"), ("FB2", "en")] {
+            let line = ["", "", "Книга", "", "", "1", "10", "1", "0", ext, "", lang].join("\x04");
+            builder.push(&parse_row(&line, &Layout::default()).unwrap());
+        }
+        let c = builder.finish();
+        let all = search(&c, &Query::default()).formats;
+        assert_eq!((all.len(), all[0].clone()), (3, ("FB2".to_owned(), 2)));
+
+        let r = search(&c, &Query { format: Some("FB2".into()), ..Default::default() });
+        assert_eq!((r.books.len(), r.formats.len()), (2, 3));
+        assert_eq!(r.langs.iter().map(|(_, count)| count).sum::<usize>(), 2);
+        let q = Query { format: Some("FB2".into()), lang: Some("en".into()), ..Default::default() };
         assert_eq!(search(&c, &q).books, [3]);
     }
 

@@ -2,7 +2,7 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use anyhow::{Result, bail};
@@ -27,6 +27,7 @@ impl Progress {
 pub struct Job {
     progress: Arc<Mutex<Progress>>,
     cancelled: Arc<AtomicBool>,
+    received: Arc<AtomicU64>,
 }
 
 impl Job {
@@ -43,6 +44,15 @@ impl Job {
 
     pub fn snapshot(&self) -> Progress {
         self.progress.lock().unwrap().clone()
+    }
+
+    /// Counts bytes that came out of a torrent.
+    pub fn receive(&self, bytes: u64) {
+        self.received.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
     }
 
     pub fn cancel(&self) {

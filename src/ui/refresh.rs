@@ -9,6 +9,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         dialog::DialogFooter,
         input::{Input, InputState},
+        radio::RadioGroup,
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -16,28 +17,32 @@ use gpui_kit::{
 };
 
 use super::scaled;
-use crate::core::config::parse_info_hash;
+use crate::core::config::{Library, parse_info_hash};
 
-/// Calls `accept` with the link to use, which is `current` when no other one is given. `separate` tells that
-/// the books are in another torrent.
+/// Calls `accept` with the library and the link to use, which is the current one when no other is given.
+/// `libraries` are those with a catalogue in a torrent, at least one.
 pub fn ask(
-    current: String,
-    separate: bool,
-    accept: impl Fn(String, &mut Window, &mut App) + 'static,
+    libraries: Vec<Library>,
+    accept: impl Fn(Library, String, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let shown = cx.new(|cx| InputState::new(window, cx).default_value(current.clone()));
+    let current_link = |library: &Library| library.catalog_magnet().unwrap_or_default().to_owned();
+    let first = current_link(&libraries[0]);
+    let shown = cx.new(|cx| InputState::new(window, cx).default_value(first));
+    let chosen = Rc::new(Cell::new(0));
+    let libraries = Rc::new(libraries);
     let new = cx.new(|cx| InputState::new(window, cx).placeholder("magnet:?xt=urn:btih:…"));
 
     let submit = Rc::new({
-        let new = new.clone();
+        let (new, chosen, libraries) = (new.clone(), chosen.clone(), libraries.clone());
         move |window: &mut Window, cx: &mut App| {
-            let link = new.read(cx).value().trim().to_owned();
-            let link = if link.is_empty() { current.clone() } else { link };
+            let library = &libraries[chosen.get()];
+            let new = new.read(cx).value().trim().to_owned();
+            let link = if new.is_empty() { current_link(library) } else { new };
             let valid = parse_info_hash(&link).is_ok();
             if valid {
-                accept(link, window, cx);
+                accept(library.clone(), link, window, cx);
             }
             valid
         }
@@ -53,6 +58,19 @@ pub fn ask(
         let link = new.read(cx).value().trim().to_owned();
         let error = (!link.is_empty()).then(|| parse_info_hash(&link).err()).flatten();
         let label = |text: &'static str| div().text_sm().font_weight(FontWeight::MEDIUM).child(text);
+        let separate = libraries[chosen.get()].has_separate_catalog();
+        let choice = (libraries.len() > 1).then(|| {
+            let (chosen, libraries, shown) = (chosen.clone(), libraries.clone(), shown.clone());
+            RadioGroup::vertical("library")
+                .children(libraries.iter().map(Library::title))
+                .selected_index(Some(chosen.get()))
+                .on_change(move |index, window, cx| {
+                    chosen.set(*index);
+                    let current = current_link(&libraries[*index]);
+                    shown.update(cx, |input, cx| input.set_value(current, window, cx));
+                    window.refresh();
+                })
+        });
         let (confirm, click) = (submit.clone(), submit.clone());
         dialog
             .title("Обновить каталог")
@@ -64,6 +82,7 @@ pub fn ask(
                         "Новые книги выходят в новой раздаче. Скопируйте её magnet-ссылку на торрент-трекере и вставьте \
                          сюда. Текущий каталог останется, пока не скачается новый.",
                     ))
+                    .children(choice)
                     .when(separate, |el| {
                         el.child(div().text_sm().text_color(muted).child(
                             "Здесь меняется только раздача с каталогом. Раздача с книгами указана в настройках.",

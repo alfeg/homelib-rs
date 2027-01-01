@@ -23,8 +23,9 @@ use gpui_kit::{
     *,
 };
 
+use super::pick_path;
 use crate::core::{
-    config::{Config, ServerMode, parse_info_hash},
+    config::{Config, Library, ServerMode},
     library, server,
     torrserve::Client,
 };
@@ -51,6 +52,8 @@ pub struct Setup {
     step: Option<usize>,
     /// Settings this form does not show are carried through unchanged.
     base: Config,
+    /// The library the wizard is about. The others have a page of their own.
+    index: usize,
     magnet: Entity<InputState>,
     inpx: Entity<InputState>,
     url: Entity<InputState>,
@@ -77,8 +80,10 @@ impl Setup {
         let mut input = |value: String, placeholder: &'static str| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(value))
         };
-        let magnet = input(config.magnet.clone(), "magnet:?xt=urn:btih:…");
-        let inpx = input(config.inpx_path.clone(), "Обычно не нужен");
+        let index = config.libraries.iter().position(|library| library.enabled).unwrap_or(0);
+        let library = &config.libraries[index];
+        let magnet = input(library.magnet.clone(), "magnet:?xt=urn:btih:…");
+        let inpx = input(library.inpx_path.clone(), "Обычно не нужен");
         let url = input(config.server_url.clone(), "http://127.0.0.1:8090");
         let folder = input(config.download_dir.display().to_string(), "Папка для книг");
 
@@ -100,6 +105,7 @@ impl Setup {
             },
             mode: (!matches!(mode, Mode::FirstRun)).then_some(config.server_mode),
             base: config,
+            index,
             magnet,
             inpx,
             url,
@@ -114,28 +120,26 @@ impl Setup {
 
     fn config(&self, cx: &App) -> Config {
         let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let mut libraries = self.base.libraries.clone();
+        let library = &mut libraries[self.index];
+        (library.magnet, library.inpx_path, library.enabled) = (text(&self.magnet), text(&self.inpx), true);
         Config {
             server_mode: self.mode.unwrap_or(self.base.server_mode),
             server_url: text(&self.url),
-            magnet: text(&self.magnet),
-            inpx_path: text(&self.inpx),
+            libraries,
             download_dir: PathBuf::from(text(&self.folder)),
             ..self.base.clone()
         }
     }
 
+    fn library<'a>(&self, config: &'a Config) -> &'a Library {
+        &config.libraries[self.index]
+    }
+
     /// What is wrong with the given step.
     fn problem(&self, step: usize, config: &Config) -> Option<String> {
         match step {
-            // A catalogue alone can be browsed without a magnet; a wrong magnet is always an error.
-            0 if config.magnet.is_empty() && config.inpx_path.is_empty() => {
-                Some("Вставьте magnet-ссылку библиотеки".to_owned())
-            }
-            0 => [Some(config.magnet.as_str()).filter(|magnet| !magnet.is_empty()), config.catalog_magnet()]
-                .into_iter()
-                .flatten()
-                .find_map(|magnet| parse_info_hash(magnet).err())
-                .map(|e| e.to_string()),
+            0 => self.library(config).problem(),
             // Without a torrent no server is used.
             SERVER_STEP if !config.needs_server() => None,
             SERVER_STEP if self.mode.is_none() => Some("Выберите, какой TorrServe использовать".to_owned()),
@@ -202,25 +206,6 @@ impl Setup {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
-    }
-
-    fn pick(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let input = if folder { self.folder.clone() } else { self.inpx.clone() };
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: !folder,
-            directories: folder,
-            multiple: false,
-            prompt: None,
-        });
-        cx.spawn_in(window, async move |_, cx| {
-            if let Ok(Ok(Some(paths))) = picked.await
-                && let Some(path) = paths.first()
-            {
-                let path = path.display().to_string();
-                input.update_in(cx, |input, window, cx| input.set_value(path, window, cx)).ok();
-            }
         })
         .detach();
     }
@@ -309,12 +294,13 @@ impl Setup {
         v_flex().gap_2().child(choice).children(offer).child(details)
     }
 
-    fn render_picker(&self, folder: bool, cx: &mut Context<Self>) -> Div {
+    fn render_picker(&self, folder: bool) -> Div {
         let (input, id) = if folder { (&self.folder, "pick-folder") } else { (&self.inpx, "pick-inpx") };
+        let path = input.clone();
         h_flex().gap_2().child(div().flex_1().child(Input::new(input))).child(
             Button::new(id)
                 .label("Выбрать…")
-                .on_click(cx.listener(move |this, _, window, cx| this.pick(folder, window, cx))),
+                .on_click(move |_, window, cx| pick_path(path.clone(), folder, window, cx)),
         )
     }
 
@@ -334,14 +320,15 @@ impl Setup {
                 ),
             });
         }
-        plan.push(if config.catalog_magnet().is_none() {
-            format!("Откроет список книг {}", config.inpx_path)
-        } else if library::is_cached(config) {
+        let library = self.library(config);
+        plan.push(if library.catalog_magnet().is_none() {
+            format!("Откроет список книг {}", library.inpx_path)
+        } else if library::is_cached(library) {
             "Откроет уже скачанный список книг".to_owned()
         } else {
             "Скачает из раздачи список книг, обычно до 50 МБ".to_owned()
         });
-        if !config.magnet.is_empty() {
+        if !library.magnet.is_empty() {
             plan.push("Будет скачивать книги только по вашей команде, по одной".to_owned());
         }
         plan.push("При следующих запусках будет узнавать на GitHub, нет ли новой версии HomeLib".to_owned());
@@ -351,7 +338,8 @@ impl Setup {
     fn render_form(&self, config: &Config, cx: &mut Context<Self>) -> Form {
         let shows = |step| self.step.is_none_or(|current| current == step);
         let mut form = Form::vertical();
-        if shows(0) {
+        // The settings leave the libraries to their own page.
+        if self.step == Some(0) {
             form = form
                 .child(
                     Field::new()
@@ -363,7 +351,7 @@ impl Setup {
                     Field::new()
                         .label("Каталог INPX отдельно")
                         .description("Если каталога нет в самой раздаче: magnet-ссылка другой раздачи или файл на диске.")
-                        .child(self.render_picker(false, cx)),
+                        .child(self.render_picker(false)),
                 );
         }
         if shows(SERVER_STEP) {
@@ -374,7 +362,7 @@ impl Setup {
             form = form.child(field);
         }
         if shows(LAST_STEP) {
-            form = form.child(Field::new().label("Папка для книг").child(self.render_picker(true, cx)));
+            form = form.child(Field::new().label("Папка для книг").child(self.render_picker(true)));
         }
         if self.step == Some(LAST_STEP) {
             let plan = self.plan(config).into_iter().map(|line| {
@@ -395,7 +383,8 @@ impl Setup {
         // The last button is the consent to download, so it says so.
         let server =
             config.needs_server() && config.server_mode == ServerMode::Managed && self.download_mb.is_some();
-        let list = config.catalog_magnet().is_some() && !library::is_cached(config);
+        let library = self.library(config);
+        let list = library.catalog_magnet().is_some() && !library::is_cached(library);
         let (left, right) = match self.step {
             None => (
                 Some(

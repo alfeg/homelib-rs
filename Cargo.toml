@@ -1,6 +1,6 @@
 [package]
 name = "homelib"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 rust-version = "1.101"
 description = "Standalone desktop client for INPX book libraries distributed over BitTorrent"
@@ -33,10 +33,16 @@ serde_json = "1"
 # The TLS of the operating system: a bundled one adds megabytes.
 ureq = { version = "3", default-features = false, features = ["json", "native-tls-no-default"] }
 zip = { version = "8", default-features = false, features = ["deflate"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["deflate", "ppmd"] }
 encoding_rs = "0.8"
 sha2 = "0.10"
 dirs = "6"
 log = "0.4"
+jiff = "1"
+base64 = "0.22"
+# Books from repacked torrents have pictures in JPEG XL, which readers do not show.
+jxl-oxide = { version = "0.12", features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png"] }
 env_logger = "0.11"
 rayon = "1"
 
@@ -48,6 +54,7 @@ embed-resource = "3"
 
 [dev-dependencies]
 tempfile = "3"
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -78,6 +85,30 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.zlib-rs]
+opt-level = 3
+
+[profile.release.package.ppmd-rust]
+opt-level = 3
+
+[profile.release.package.jxl-bitstream]
+opt-level = 3
+
+[profile.release.package.jxl-coding]
+opt-level = 3
+
+[profile.release.package.jxl-color]
+opt-level = 3
+
+[profile.release.package.jxl-grid]
+opt-level = 3
+
+[profile.release.package.jxl-modular]
+opt-level = 3
+
+[profile.release.package.jxl-render]
+opt-level = 3
+
+[profile.release.package.jxl-vardct]
 opt-level = 3
 
 [profile.release.package.encoding_rs]

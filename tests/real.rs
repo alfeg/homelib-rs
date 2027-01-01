@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use homelib::core::{
     books,
-    config::{Config, ServerMode},
+    config::{Config, Library, ServerMode},
     filter::Columns,
     library,
     progress::Job,
@@ -30,9 +30,14 @@ fn timed<T>(name: &str, work: impl FnOnce() -> T) -> T {
 #[test]
 #[ignore = "needs HOMELIB_TEST_INPX"]
 fn catalog() {
-    let config = Config { inpx_path: std::env::var("HOMELIB_TEST_INPX").unwrap(), ..Default::default() };
-    let catalog = timed("open", || library::open_local(&config, &Job::default())).unwrap().unwrap();
-    println!("{} books, version {:?}", catalog.len(), catalog.version);
+    // Several files, separated like folders in PATH, make one catalogue.
+    let files = std::env::var_os("HOMELIB_TEST_INPX").unwrap();
+    let library =
+        |path: std::path::PathBuf| Library { inpx_path: path.display().to_string(), ..Default::default() };
+    let config =
+        Config { libraries: std::env::split_paths(&files).map(library).collect(), ..Default::default() };
+    let catalog = timed("open", || library::open_local(&config, &Job::default())).unwrap().catalog.unwrap();
+    println!("{} books, {:?}", catalog.len(), catalog.sources);
     assert!(catalog.len() > 1000);
 
     for text in [
@@ -93,22 +98,24 @@ fn torrent() {
     let folder = tempfile::tempdir().unwrap();
     // A server that is already running; without it the managed one is used.
     let existing = std::env::var("HOMELIB_TEST_SERVER").ok();
+    let library = Library { magnet: std::env::var("HOMELIB_TEST_MAGNET").unwrap(), ..Default::default() };
     let config = Config {
         server_mode: if existing.is_some() { ServerMode::Existing } else { ServerMode::Managed },
         server_url: existing.clone().unwrap_or_default(),
-        magnet: std::env::var("HOMELIB_TEST_MAGNET").unwrap(),
+        libraries: vec![library.clone()],
         download_dir: folder.path().into(),
         ..Default::default()
     };
     let job = Job::default();
     let server = timed("server", || Server::connect(&config, &job)).unwrap();
     println!("{} at {}", server.version, server.client.url());
-    let catalog = timed("fetch", || library::fetch(&config, &server, &job)).unwrap();
-    println!("{} books, version {:?}", catalog.len(), catalog.version);
+    timed("fetch", || library::fetch(&library, &server.client, server.is_managed(), None, &job)).unwrap();
+    let catalog = library::open_local(&config, &job).unwrap().catalog.unwrap();
+    println!("{} books, {:?}", catalog.len(), catalog.sources);
 
     let found = search(&catalog, &Query { text: "чук и гек гайдар".into(), ..Default::default() });
     let request = books::Request::new(&catalog.book(found.books[0]));
-    let path = timed("book", || books::download(&config, &server, &request, &job)).unwrap();
+    let path = timed("book", || books::download(folder.path(), &server, &request, &job)).unwrap();
     let size = std::fs::metadata(&path).unwrap().len();
     println!("{} ({size} bytes)", path.display());
     assert_eq!(size, catalog.book(found.books[0]).size());

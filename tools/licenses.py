@@ -84,6 +84,7 @@ def build():
     packages = linked_packages()
     users = collections.OrderedDict()
     without = []
+    siblings = {}
     apache = None
     for package in packages:
         name = f"{package['name']} {package['version']}"
@@ -91,7 +92,9 @@ def build():
         apache = apache or next((t for t in texts if "Apache License" in t and "APPENDIX" in t), None)
         for text in filter(None, texts):
             users.setdefault(text, []).append(name)
-        if not any(texts):
+        if any(texts):
+            siblings.setdefault((package["repository"], package["license"]), texts)
+        else:
             without.append((name, package))
     for name, package in without:
         license = package["license"] or ""
@@ -100,6 +103,9 @@ def build():
             text = tidy(MIT.format(holder=holder or f"the {package['name']} authors"))
         elif "Apache-2.0" in license and apache:
             text = apache
+        elif package["repository"] and (package["repository"], license) in siblings:
+            # Another package of the same repository under the same license.
+            text = next(filter(None, siblings[package["repository"], license]))
         else:
             sys.exit(f"{name} ({license}) has no license text")
         users.setdefault(text, []).append(name)

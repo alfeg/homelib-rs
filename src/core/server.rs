@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     config::{Config, DEFAULT_SERVER_URL, ServerMode, data_dir},
+    journal,
     progress::Job,
     torrserve::{Client, http_config},
 };
@@ -217,6 +218,16 @@ impl Partial {
     }
 }
 
+impl Write for Partial {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.file.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 impl Drop for Partial {
     fn drop(&mut self) {
         if let Some(path) = &self.path {
@@ -267,7 +278,7 @@ fn start(binary: &Path, dir: &Path, mut port: impl FnMut() -> Result<u16>, job: 
         match launch(binary, dir, port()?, lock.try_clone()?, job)? {
             Launch::Ready(server) => return Ok(server),
             Launch::Exited(status) if attempt < START_ATTEMPTS => {
-                log::warn!("TorrServe exited on start, attempt {attempt}: {status}");
+                journal::error(format!("TorrServe завершился при запуске, попытка {attempt}: {status}"));
                 attempt += 1;
             }
             Launch::Exited(status) => bail!(

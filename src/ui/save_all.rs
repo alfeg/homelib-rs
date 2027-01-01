@@ -96,6 +96,9 @@ pub fn report(result: &anyhow::Result<Outcome>, cancelled: bool) -> Option<Notif
         return Some(Notification::success(saved));
     };
     let rest = if outcome.stopped { ". Остальные не скачивались" } else { "" };
-    let text = format!("Не скачано из-за ошибок: {}{rest}. Последняя: {error}", grouped(outcome.failed));
+    let text = format!(
+        "Не скачано из-за ошибок: {}{rest}. Последняя: {error}\nНажмите, чтобы увидеть все в журнале",
+        grouped(outcome.failed)
+    );
     Some(Notification::error(text).title(saved).autohide(false))
 }

@@ -9,7 +9,8 @@ use std::{
 
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Sizable as _, Theme, ThemeMode, WindowExt as _,
+        ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, Theme, ThemeMode,
+        WindowExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         link::Link,
@@ -27,6 +28,8 @@ use super::{
     DEFAULT_FONT_SIZE,
     about::{self, About},
     browser::{Browser, BrowserEvent},
+    journal::panel,
+    libraries::{Libraries, LibrariesEvent},
     progress_text, refresh, save_all,
     setup::{self, Setup, SetupEvent},
     table::Books,
@@ -34,8 +37,8 @@ use super::{
 use crate::core::{
     books,
     catalog::Catalog,
-    config::{Config, ServerMode, TEXT_SIZES},
-    library,
+    config::{Config, Library, ServerMode, TEXT_SIZES},
+    journal, library,
     progress::Job,
     server::{self, Server},
     update,
@@ -43,6 +46,7 @@ use crate::core::{
 
 enum Screen {
     Setup(Entity<Setup>, #[allow(dead_code)] Subscription),
+    Libraries(Entity<Libraries>, #[allow(dead_code)] Subscription),
     Loading,
     Library,
     About(Entity<About>, #[allow(dead_code)] Subscription),
@@ -78,7 +82,12 @@ pub struct App {
     /// Opening the library, or refreshing its catalogue.
     job: Job,
     refreshing: bool,
+    /// Shown libraries whose catalogues have to be fetched once there is a server.
+    missing: Vec<Library>,
     batch: Option<Batch>,
+    journal_open: bool,
+    /// The state of the journal when it was last drawn.
+    journal_version: u64,
     /// Dropping a task abandons its result, so replacing one is enough to supersede it.
     open_task: Option<Task<()>>,
     connect_task: Option<Task<()>>,
@@ -101,7 +110,9 @@ impl App {
                 cx.background_executor().timer(Duration::from_millis(120)).await;
                 let alive = this.update(cx, |this, cx| {
                     this.show_finished(cx);
-                    if this.is_busy() {
+                    let version = journal::version();
+                    let changed = std::mem::replace(&mut this.journal_version, version) != version;
+                    if this.is_busy() || changed && this.journal_open {
                         cx.notify();
                     }
                 });
@@ -123,7 +134,10 @@ impl App {
             browser: None,
             job: Job::default(),
             refreshing: false,
+            missing: Vec::new(),
             batch: None,
+            journal_open: false,
+            journal_version: 0,
             open_task: None,
             connect_task: None,
             update: None,
@@ -214,6 +228,28 @@ impl App {
         cx.notify();
     }
 
+    fn show_libraries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let list = self.config.libraries.clone();
+        let page = cx.new(|_| Libraries::new(list));
+        let events = cx.subscribe_in(&page, window, |this, _, event, window, cx| {
+            this.screen = Screen::Library;
+            cx.notify();
+            if let LibrariesEvent::Save(libraries) = event
+                && this.config.libraries != *libraries
+            {
+                this.cancel_batch();
+                this.config.libraries = libraries.clone();
+                this.save_config(window, cx);
+                if !this.config.needs_server() {
+                    this.disconnect_in_background(cx);
+                }
+                this.open(window, cx);
+            }
+        });
+        self.screen = Screen::Libraries(page, events);
+        cx.notify();
+    }
+
     fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let about = cx.new(|_| About::new(self.update.clone()));
         let events = cx.subscribe_in(&about, window, |this, _, _: &about::Close, _, cx| {
@@ -249,21 +285,49 @@ impl App {
 
         let (config, job) = (self.config.clone(), self.job.clone());
         self.open_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let local = cx.background_spawn(async move { library::open_local(&config, &job) }).await;
-            this.update_in(cx, |this, window, cx| match local {
-                Ok(Some(catalog)) => {
-                    this.show_library(catalog, window, cx);
-                    this.connect(window, cx);
+            let opened = cx.background_spawn(async move { library::open_local(&config, &job) }).await;
+            this.update_in(cx, |this, window, cx| {
+                let missing = match opened {
+                    Ok(opened) => this.show_opened(opened, window, cx),
+                    Err(e) => return this.open_failed(e, window, cx),
+                };
+                this.missing = missing;
+                if this.browser.is_none() && this.missing.is_empty() {
+                    return;
                 }
-                Ok(None) => match &this.connection {
-                    Connection::Ready(server) => this.fetch(this.config.clone(), server.clone(), window, cx),
-                    // Connecting continues with the catalogue once the server answers.
+                match &this.connection {
+                    Connection::Ready(server) => this.fetch_missing(server.clone(), window, cx),
+                    // Connecting continues with the missing catalogues once the server answers.
                     _ => this.connect(window, cx),
-                },
-                Err(e) => this.open_failed(e, window, cx),
+                }
             })
             .ok();
         }));
+    }
+
+    /// Shows what could be opened and returns the libraries that have to be fetched.
+    fn show_opened(
+        &mut self,
+        opened: library::Opened,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Library> {
+        let library::Opened { catalog, missing, errors } = opened;
+        if let Some(catalog) = catalog {
+            self.show_library(catalog, window, cx);
+        } else if missing.is_empty() {
+            self.open_failed(anyhow::anyhow!(errors.join("\n")), window, cx);
+            return missing;
+        }
+        self.tell_errors(errors, window, cx);
+        missing
+    }
+
+    fn tell_errors(&self, errors: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        for error in errors {
+            let message = Notification::error(error).title("Библиотека не открыта").autohide(false);
+            window.push_notification(message, cx);
+        }
     }
 
     fn open_failed(&mut self, error: anyhow::Error, window: &mut Window, cx: &mut Context<Self>) {
@@ -283,6 +347,7 @@ impl App {
             BrowserEvent::Save(id) => this.get_book(*id, false, window, cx),
             BrowserEvent::Open(id) => this.get_book(*id, true, window, cx),
             BrowserEvent::Reveal(id) => this.reveal_book(*id, cx),
+            BrowserEvent::Libraries => this.show_libraries(window, cx),
             BrowserEvent::SaveAll { title, ids, similar } => {
                 this.ask_save_all(title.clone(), ids, *similar, window, cx)
             }
@@ -324,14 +389,13 @@ impl App {
             this.update_in(cx, |this, window, cx| match result {
                 Ok(server) => {
                     let server = Arc::new(server);
+                    journal::note(format!("TorrServe {} работает: {}", server.version, server.client.url()));
                     this.connection = Connection::Ready(server.clone());
                     cx.notify();
-                    if this.browser.is_none() {
-                        this.fetch(this.config.clone(), server, window, cx);
-                    }
+                    this.fetch_missing(server, window, cx);
                 }
                 Err(e) => {
-                    log::warn!("connect: {e:#}");
+                    journal::error(format!("Нет связи с TorrServe\n{e:#}"));
                     this.connection = Connection::Failed(e.to_string().into());
                     if this.browser.is_none() {
                         this.open_failed(e, window, cx);
@@ -343,21 +407,70 @@ impl App {
         }));
     }
 
-    /// Fetches the catalogue `config` names. Its link is kept only once that works.
-    fn fetch(&mut self, config: Config, server: Arc<Server>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Fetches the catalogues that are not on disk yet, while the others can already be used.
+    fn fetch_missing(&mut self, server: Arc<Server>, window: &mut Window, cx: &mut Context<Self>) {
+        let missing = std::mem::take(&mut self.missing);
+        if missing.is_empty() {
+            return;
+        }
+        if self.browser.is_some() {
+            self.job = Job::default();
+            self.refreshing = true;
+            cx.notify();
+        }
+        self.fetch(missing, self.config.libraries.clone(), server, window, cx);
+    }
+
+    /// Fetches the catalogues of `wanted` and opens `libraries`, which are kept only once that works.
+    fn fetch(
+        &mut self,
+        wanted: Vec<Library>,
+        libraries: Vec<Library>,
+        server: Arc<Server>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let job = self.job.clone();
-        let (magnet, inpx) = (config.magnet.clone(), config.inpx_path.clone());
+        let config = Config { libraries: libraries.clone(), ..self.config.clone() };
+        // With nothing else to show the user waits as long as it takes, otherwise the others have their turn.
+        let timeout = (config.shown().count() > 1).then_some(Duration::from_secs(600));
         self.open_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let catalog = cx.background_spawn(async move { library::fetch(&config, &server, &job) }).await;
+            let result = cx
+                .background_spawn(async move {
+                    let mut errors = Vec::new();
+                    for library in &wanted {
+                        let save = server.is_managed();
+                        if let Err(e) = library::fetch(library, &server.client, save, timeout, &job) {
+                            job.check()?;
+                            journal::error(format!(
+                                "Не скачан каталог библиотеки {}\nПричина: {e:#}",
+                                library.title()
+                            ));
+                            errors.push((library.title(), e));
+                        }
+                    }
+                    if errors.len() == wanted.len() {
+                        // Nothing new to open.
+                        let several = timeout.is_some();
+                        let text = errors.into_iter().map(|(title, e)| {
+                            if several { format!("{title}: {e:#}") } else { format!("{e:#}") }
+                        });
+                        anyhow::bail!(text.collect::<Vec<_>>().join("\n"));
+                    }
+                    let mut opened = library::open_local(&config, &job)?;
+                    opened.errors.extend(errors.into_iter().map(|(title, e)| format!("{title}: {e:#}")));
+                    Ok(opened)
+                })
+                .await;
             this.update_in(cx, |this, window, cx| {
                 this.refreshing = false;
-                match catalog {
-                    Ok(catalog) => {
-                        if (&this.config.magnet, &this.config.inpx_path) != (&magnet, &inpx) {
-                            (this.config.magnet, this.config.inpx_path) = (magnet, inpx);
+                match result {
+                    Ok(opened) => {
+                        if this.config.libraries != libraries {
+                            this.config.libraries = libraries;
                             this.save_config(window, cx);
                         }
-                        this.show_library(catalog, window, cx)
+                        this.show_opened(opened, window, cx);
                     }
                     Err(e) => this.open_failed(e, window, cx),
                 }
@@ -366,24 +479,35 @@ impl App {
         }));
     }
 
+    /// The shown libraries whose catalogue is in a torrent.
+    fn refreshable(&self) -> Vec<Library> {
+        self.config.shown().filter(|library| library.catalog_magnet().is_some()).cloned().collect()
+    }
+
     fn ask_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(current) = self.config.catalog_magnet().map(str::to_owned) else { return };
+        let libraries = self.refreshable();
+        if libraries.is_empty() {
+            return;
+        }
         let app = cx.weak_entity();
-        let accept = move |magnet: String, window: &mut Window, cx: &mut gpui_kit::App| {
-            app.update(cx, |this, cx| this.refresh(magnet, window, cx)).ok();
+        let accept = move |library: Library, magnet: String, window: &mut Window, cx: &mut gpui_kit::App| {
+            app.update(cx, |this, cx| this.refresh(library, magnet, window, cx)).ok();
         };
-        refresh::ask(current, self.config.has_separate_catalog(), accept, window, cx);
+        refresh::ask(libraries, accept, window, cx);
     }
 
     /// Fetches the catalogue from the torrent while the current one stays usable.
-    fn refresh(&mut self, magnet: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Connection::Ready(server) = &self.connection {
-            let server = server.clone();
-            self.job = Job::default();
-            self.refreshing = true;
-            self.fetch(self.config.with_catalog_magnet(magnet), server, window, cx);
-            cx.notify();
-        }
+    fn refresh(&mut self, library: Library, magnet: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Connection::Ready(server) = &self.connection else { return };
+        let server = server.clone();
+        let newer = library.with_catalog_magnet(magnet);
+        let mut libraries = self.config.libraries.clone();
+        let Some(place) = libraries.iter_mut().find(|other| **other == library) else { return };
+        *place = newer.clone();
+        self.job = Job::default();
+        self.refreshing = true;
+        self.fetch(vec![newer], libraries, server, window, cx);
+        cx.notify();
     }
 
     /// A torrent nobody shares is searched for without end, so there has to be a way out.
@@ -429,14 +553,11 @@ impl App {
     /// The server to fetch books with, or a message about why there is none.
     fn server_for_books(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Arc<Server>> {
         match &self.connection {
-            // The server may be there only for the catalogue.
-            Connection::Ready(server) if !self.config.magnet.is_empty() => return Some(server.clone()),
+            Connection::Ready(server) => return Some(server.clone()),
             Connection::Connecting(_) => {
                 window.push_notification("TorrServe ещё запускается, попробуйте через несколько секунд", cx);
             }
-            Connection::Off | Connection::Ready(_) => {
-                window.push_notification("Чтобы скачивать книги, укажите magnet-ссылку в настройках", cx);
-            }
+            Connection::Off => window.push_notification(NO_MAGNET, cx),
             Connection::NeedsDownload(_) => {
                 window.push_notification(
                     "Чтобы скачивать книги, нужен TorrServe. Скачать его можно внизу окна",
@@ -472,8 +593,13 @@ impl App {
         let delegate = table.read(cx).delegate();
         let mut bytes = 0;
         let mut wanted = Vec::new();
+        let mut unavailable = 0;
         for &id in ids {
             let book = catalog.book(id);
+            if book.magnet().is_empty() {
+                unavailable += 1;
+                continue;
+            }
             let request = books::Request::new(&book);
             if !delegate.saved.contains(&request.file_name) && !delegate.fetching.contains(&id) {
                 bytes += book.size();
@@ -481,14 +607,16 @@ impl App {
             }
         }
         if wanted.is_empty() {
-            window.push_notification("Все эти книги уже скачаны", cx);
+            let text =
+                if unavailable > 0 { NO_MAGNET } else { "Все эти книги уже скачаны" };
+            window.push_notification(text, cx);
             return;
         }
         let plan = save_all::Plan {
             title: title.into(),
             count: wanted.len(),
             bytes,
-            skipped: ids.len() - wanted.len(),
+            skipped: ids.len() - unavailable - wanted.len(),
             similar,
             folder: self.config.download_dir.display().to_string().into(),
         };
@@ -524,12 +652,12 @@ impl App {
         self.batch = Some(Batch { job: job.clone(), finished: finished.clone(), table, ids: ids.clone() });
         cx.notify();
 
-        let config = self.config.clone();
+        let folder = self.config.download_dir.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (worker, cancel) = (server.clone(), job.clone());
             let (result, alive) = cx
                 .background_spawn(async move {
-                    let result = books::download_all(&config, &worker, &requests, &job, |i, saved| {
+                    let result = books::download_all(&folder, &worker, &requests, &job, |i, saved| {
                         finished.lock().unwrap().push((ids[i], requests[i].file_name.clone(), saved));
                     });
                     let failed = !matches!(&result, Ok(outcome) if !outcome.stopped);
@@ -552,7 +680,9 @@ impl App {
                     this.connection = Connection::Failed("TorrServe перестал отвечать".into());
                 }
                 cx.notify();
+                let failed = !matches!(&result, Ok(outcome) if outcome.error.is_none());
                 if let Some(message) = save_all::report(&result, cancel.is_cancelled()) {
+                    let message = if failed { this.with_details(message, cx) } else { message };
                     window.push_notification(message, cx);
                 }
             })
@@ -607,6 +737,10 @@ impl App {
             }
             return;
         }
+        if request.magnet.is_empty() {
+            window.push_notification(NO_MAGNET, cx);
+            return;
+        }
         let Some(server) = self.server_for_books(window, cx) else { return };
         let table = browser.read(cx).table.clone();
         let started = table.update(cx, |table, cx| {
@@ -616,13 +750,13 @@ impl App {
         if !started {
             return;
         }
-        let config = self.config.clone();
-        let file_name = request.file_name.clone();
+        let folder = self.config.download_dir.clone();
+        let (file_name, library) = (request.file_name.clone(), request.library.clone());
         cx.spawn_in(window, async move |this, cx| {
             let worker = server.clone();
             let result = cx
                 .background_spawn(async move {
-                    books::download(&config, &worker, &request, &Job::default())
+                    books::download(&folder, &worker, &request, &Job::default())
                         .map_err(|e| (e, worker.is_alive()))
                 })
                 .await;
@@ -637,14 +771,15 @@ impl App {
                 Ok(path) if open => cx.open_with_system(&path),
                 Ok(_) => {}
                 Err((e, alive)) => {
-                    let message = format!("{e:#}");
+                    let message =
+                        format!("{e:#}\nБиблиотека: {library}\nНажмите, чтобы увидеть подробности в журнале");
                     let current = matches!(&this.connection, Connection::Ready(s) if Arc::ptr_eq(s, &server));
                     if !alive && current {
                         this.connection = Connection::Failed("TorrServe перестал отвечать".into());
                         cx.notify();
                     }
                     window.push_notification(
-                        Notification::error(message).title("Книга не скачана").autohide(false),
+                        this.with_details(Notification::error(message).title("Книга не скачана"), cx),
                         cx,
                     );
                 }
@@ -652,6 +787,18 @@ impl App {
             .ok();
         })
         .detach();
+    }
+
+    /// Stays until it is closed. A click opens the journal.
+    fn with_details(&self, message: Notification, cx: &mut Context<Self>) -> Notification {
+        let app = cx.weak_entity();
+        message.autohide(false).on_click(move |_, _, cx| {
+            app.update(cx, |this, cx| {
+                this.journal_open = true;
+                cx.notify();
+            })
+            .ok();
+        })
     }
 
     fn reveal_book(&mut self, id: u32, cx: &mut Context<Self>) {
@@ -707,10 +854,11 @@ impl App {
             Connection::Failed(error) => (error.to_string(), cx.theme().danger, true),
         };
         let read = browser.read(cx);
-        let version = &read.catalog().version;
         let mut left = read.summary();
-        if !version.is_empty() {
-            left = format!("{left}  ·  каталог {version}");
+        match &read.catalog().sources[..] {
+            [source] if source.version.is_empty() => {}
+            [source] => left = format!("{left}  ·  каталог {}", source.version),
+            sources => left = format!("{left}  ·  библиотек: {}", sources.len()),
         }
         if let Some(batch) = &self.batch {
             left = progress_text(&batch.job.snapshot());
@@ -776,7 +924,7 @@ impl App {
                     .label("Обновить каталог")
                     .tooltip("Скачать каталог из новой раздачи или заново из этой")
                     .loading(self.refreshing)
-                    .disabled(!ready || self.refreshing || self.config.catalog_magnet().is_none())
+                    .disabled(!ready || self.refreshing || self.refreshable().is_empty())
                     .on_click(cx.listener(|this, _, window, cx| this.ask_refresh(window, cx))),
             )
             .when(self.refreshing, |bar| {
@@ -788,6 +936,18 @@ impl App {
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_refresh(cx))),
                 )
             })
+            .right(
+                Button::new("toggle-journal")
+                    .ghost()
+                    .xsmall()
+                    .label("Журнал")
+                    .tooltip("Что скачивалось, откуда и что не получилось")
+                    .selected(self.journal_open)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.journal_open = !this.journal_open;
+                        cx.notify();
+                    })),
+            )
             .right(
                 Button::new("smaller-text")
                     .ghost()
@@ -837,9 +997,22 @@ impl App {
                     .tooltip("О программе")
                     .on_click(cx.listener(|this, _, window, cx| this.show_about(window, cx))),
             );
-        v_flex().size_full().child(div().flex_1().min_h_0().child(browser.clone())).child(status)
+        let journal = self.journal_open.then(|| {
+            let close = cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.journal_open = false;
+                cx.notify();
+            });
+            panel(close, cx)
+        });
+        v_flex()
+            .size_full()
+            .child(div().flex_1().min_h_0().overflow_hidden().child(browser.clone()))
+            .children(journal)
+            .child(status)
     }
 }
+
+const NO_MAGNET: &str = "У библиотеки этой книги нет magnet-ссылки, поэтому доступен только каталог";
 
 /// Names of the files already in the download folder.
 fn file_names(folder: &Path) -> HashSet<String> {
@@ -851,6 +1024,7 @@ impl Render for App {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match (&self.screen, &self.browser) {
             (Screen::Setup(setup, _), _) => setup.clone().into_any_element(),
+            (Screen::Libraries(page, _), _) => page.clone().into_any_element(),
             (Screen::About(about, _), _) => about.clone().into_any_element(),
             (Screen::Library, Some((browser, _))) => {
                 let browser = browser.clone();

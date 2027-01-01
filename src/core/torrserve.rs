@@ -18,7 +18,7 @@ use ureq::{
     typestate::AgentScope,
 };
 
-use super::progress::Job;
+use super::{journal, progress::Job};
 
 /// Large blocks matter: a ZIP directory is read in tiny pieces, and each uncached piece would be
 /// its own request.
@@ -35,7 +35,7 @@ const UNREACHABLE: io::ErrorKind = io::ErrorKind::NotConnected;
 ///
 /// By default TorrServe passes data on before checking its hash. A peer whose files have changed
 /// since the torrent was made then causes wrong bytes, which are replaced once the check fails.
-pub fn reread_damaged<T>(job: &Job, mut work: impl FnMut() -> Result<T>) -> Result<T> {
+pub fn reread_damaged<T>(what: &str, job: &Job, mut work: impl FnMut() -> Result<T>) -> Result<T> {
     let mut attempt = 1;
     loop {
         let error = match work() {
@@ -52,7 +52,9 @@ pub fn reread_damaged<T>(job: &Job, mut work: impl FnMut() -> Result<T>) -> Resu
                 "Из раздачи приходят повреждённые данные. Возможно, она устарела и нужна новая magnet-ссылка",
             ));
         }
-        log::warn!("damaged data, attempt {attempt}: {error:#}");
+        journal::error(format!(
+            "Повреждённые данные, попытка {attempt} из {DAMAGED_ATTEMPTS}: {what}\n{error:#}"
+        ));
         attempt += 1;
         job.sleep(DAMAGED_DELAY)?;
     }
@@ -83,6 +85,8 @@ struct Torrent {
     active_peers: u32,
     #[serde(default)]
     total_peers: u32,
+    #[serde(default)]
+    bytes_read_data: u64,
 }
 
 impl Torrent {
@@ -235,6 +239,11 @@ impl Client {
         }
     }
 
+    /// How many bytes of the torrent the server has taken from peers. Starts again when it forgets the torrent.
+    pub fn downloaded(&self, hash: &str) -> Result<u64> {
+        Ok(self.torrents(json!({ "action": "get", "hash": hash }))?.bytes_read_data)
+    }
+
     pub fn reader(&self, hash: &str, file: &TorrentFile, job: &Job) -> TorrentReader {
         TorrentReader {
             client: self.clone(),
@@ -298,11 +307,14 @@ impl TorrentReader {
                 Err(e) if attempt == ATTEMPTS => {
                     return Err(anyhow!("Не удалось прочитать данные из раздачи: {e:#}"));
                 }
-                Err(e) => log::warn!("range {start}-{end}, attempt {attempt}: {e:#}"),
+                Err(e) => journal::error(format!(
+                    "TorrServe не отдал данные, попытка {attempt} из {ATTEMPTS}\n{e:#}"
+                )),
             }
             attempt += 1;
             self.job.sleep(RETRY_DELAY)?;
         };
+        self.job.receive(bytes.len() as u64);
         if self.blocks.len() == CACHED_BLOCKS {
             self.blocks.remove(0);
         }
@@ -370,7 +382,7 @@ pub(crate) mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         std::thread::spawn(move || {
-            let (mut truncate, mut damage) = (truncate, damage);
+            let (mut truncate, mut damage, mut taken) = (truncate, damage, 0);
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -401,11 +413,13 @@ pub(crate) mod tests {
                         .enumerate()
                         .map(|(i, (path, data))| json!({"id": i + 1, "path": path, "length": data.len()}))
                         .collect();
-                    (200, json!({ "file_stats": list }).to_string().into_bytes())
+                    (200, json!({ "file_stats": list, "bytes_read_data": taken }).to_string().into_bytes())
                 } else if let Some((_, rest)) = first.split_once("index=") {
                     let id: usize = rest.split('&').next().unwrap().parse().unwrap();
                     let (start, end) = range.unwrap();
                     let mut data = files[id - 1].1[start..=end].to_vec();
+                    // Whole pieces come from peers, more than what was asked for.
+                    taken += 4_000_000;
                     if damage > 0 {
                         damage -= 1;
                         data.iter_mut().for_each(|byte| *byte ^= 0x55);
